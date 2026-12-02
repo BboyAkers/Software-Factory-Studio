@@ -87,7 +87,7 @@ describe('integrations', () => {
     const res = await w.call<Integration[]>('GET', '/integrations', { role: 'viewer' });
     expect(res.status).toBe(200);
     const integrations = res.body.map((i) => IntegrationSchema.parse(i));
-    expect(integrations.map((i) => i.id)).toEqual(['github', 'slack', 'anthropic', 'openai', 'deepseek', 'semgrep', 'sentry', 'datadog']);
+    expect(integrations.map((i) => i.id)).toEqual(['github', 'slack', 'anthropic', 'openai', 'google', 'semgrep', 'sentry', 'datadog']);
     expect(integrations.map((i) => i.category)).toEqual([
       'Source control',
       'Notifications',
@@ -107,7 +107,7 @@ describe('integrations', () => {
       slack: ['disconnected', false],
       anthropic: ['connected', true],
       openai: ['connected', true],
-      deepseek: ['connected', true],
+      google: ['connected', true],
       semgrep: ['connected', true],
       sentry: ['disconnected', false],
       datadog: ['disconnected', false],
@@ -309,9 +309,9 @@ describe('integrations', () => {
     });
 
     it('audits the rotation by connector only', async () => {
-      await rotate('deepseek');
+      await rotate('google');
       const [entry] = await audit('integration.key_rotated');
-      expect(entry).toMatchObject({ actor: 'u-admin', target: { integrationId: 'deepseek' } });
+      expect(entry).toMatchObject({ actor: 'u-admin', target: { integrationId: 'google' } });
       expect(Object.keys(entry!.target)).toEqual(['integrationId']);
     });
 

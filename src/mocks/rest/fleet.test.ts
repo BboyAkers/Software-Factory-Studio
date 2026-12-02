@@ -98,9 +98,9 @@ describe('the fleet', () => {
     const map = Object.fromEntries(agents.map((a) => [a.id, [a.config.model.primary, a.config.model.fallbacks]]));
     expect(map).toEqual({
       'architect-prime': ['anthropic/claude-opus', ['anthropic/claude-sonnet', 'openai/gpt-4o']],
-      codecraft: ['anthropic/claude-sonnet', ['deepseek/deepseek-v3', 'openai/gpt-4o']],
-      gatekeeper: ['anthropic/claude-sonnet', ['anthropic/claude-haiku', 'deepseek/deepseek-v3']],
-      'secops-vanguard': ['anthropic/claude-sonnet', ['openai/gpt-4o', 'deepseek/deepseek-v3']],
+      codecraft: ['anthropic/claude-sonnet', ['google/gemini-2.5-pro', 'openai/gpt-4o']],
+      gatekeeper: ['anthropic/claude-sonnet', ['anthropic/claude-haiku', 'google/gemini-2.5-pro']],
+      'secops-vanguard': ['anthropic/claude-sonnet', ['openai/gpt-4o', 'google/gemini-2.5-pro']],
       docuforge: ['anthropic/claude-haiku', ['anthropic/claude-sonnet', 'openai/gpt-4o']],
       sentrywatch: ['anthropic/claude-sonnet', ['anthropic/claude-haiku', 'openai/gpt-4o']],
     });
@@ -205,7 +205,7 @@ describe('the model catalog', () => {
       ['anthropic/claude-opus', 'anthropic', 15_000_000, 1_500_000, 75_000_000, 200_000],
       ['anthropic/claude-sonnet', 'anthropic', 3_000_000, 300_000, 15_000_000, 200_000],
       ['anthropic/claude-haiku', 'anthropic', 800_000, 80_000, 4_000_000, 200_000],
-      ['deepseek/deepseek-v3', 'deepseek', 270_000, 70_000, 1_100_000, 128_000],
+      ['google/gemini-2.5-pro', 'google', 1_250_000, 310_000, 10_000_000, 1_000_000],
       ['openai/gpt-4o', 'openai', 2_500_000, 1_250_000, 10_000_000, 128_000],
     ]);
   });
@@ -228,7 +228,7 @@ describe('fleet stats', () => {
     expect(s.providers.map((p) => [p.id, p.status])).toEqual([
       ['anthropic', 'online'],
       ['openai', 'online'],
-      ['deepseek', 'online'],
+      ['google', 'online'],
     ]);
     for (const p of s.providers) {
       expect(p.p50LatencyMs, p.id).toBeGreaterThan(100);

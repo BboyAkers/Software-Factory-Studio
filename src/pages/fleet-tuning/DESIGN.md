@@ -4,7 +4,7 @@ The Fleet & Tuning feature configures the autonomous specialist agent fleet, hie
 
 ## Responsibilities
 - **Agent Models Hierarchy**: Visual tree showing the Lead Architect (`Architect-Prime`) directing the 5 downstream autonomous specialists (`CodeCraft`, `GateKeeper`, `SecOps-Vanguard`, `DocuForge`, `SentryWatch`).
-- **Segmented Model Routing**: Select pinned LLM releases (Claude Opus, Sonnet, Haiku, GPT-4o, DeepSeek-V3) per specialist with live release identifier readouts.
+- **Segmented Model Routing**: Select pinned LLM releases (Anthropic Claude, OpenAI GPT/o3, Google Gemini) per specialist with live release identifier readouts.
 - **System Prompt & Tuning Drawer**: Slide-out drawer to inspect and adjust agent system prompts, reasoning effort, temperature, execution limits, and skill definitions.
 - **Intake & Manual Triggers**: Manual cycle trigger (`Run now`) for intake agents (`Architect-Prime`, `SentryWatch`).
 - **Role-Based Governance**: Viewers read configuration in read-only mode. Maintainers and Admins tune prompts and run cycles.

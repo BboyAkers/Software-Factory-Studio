@@ -7,7 +7,7 @@ export const IntegrationIdSchema = z.enum([
   'slack',
   'anthropic',
   'openai',
-  'deepseek',
+  'google',
   'semgrep',
   'sentry',
   'datadog',

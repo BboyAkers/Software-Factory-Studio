@@ -1,9 +1,9 @@
 import { createStore, useStore } from '../api/state';
 import type { Agent, Integration, ModelId } from '../contracts';
 
-export type ModelProviderId = 'anthropic' | 'openai' | 'deepseek';
+export type ModelProviderId = 'anthropic' | 'openai' | 'google';
 
-export const PROVIDER_ORDER: readonly ModelProviderId[] = ['anthropic', 'openai', 'deepseek'];
+export const PROVIDER_ORDER: readonly ModelProviderId[] = ['anthropic', 'openai', 'google'];
 
 export interface ProviderMeta {
   id: ModelProviderId;
@@ -28,12 +28,12 @@ export const PROVIDER_META: Record<ModelProviderId, ProviderMeta> = {
     keyPrefix: 'sk-proj-',
     placeholder: 'sk-proj-...',
   },
-  deepseek: {
-    id: 'deepseek',
-    name: 'DeepSeek',
-    modelLabel: 'DeepSeek R1 & V3',
-    keyPrefix: 'sk-',
-    placeholder: 'sk-...',
+  google: {
+    id: 'google',
+    name: 'Google Gemini',
+    modelLabel: 'Gemini 2.5',
+    keyPrefix: 'AIza',
+    placeholder: 'AIza...',
   },
 };
 
@@ -131,41 +131,41 @@ export const PROVIDER_MODELS: Record<ModelProviderId, readonly ProviderModelOpti
       tier: 'fast',
     },
   ],
-  deepseek: [
+  google: [
     {
-      id: 'deepseek/deepseek-r1',
-      catalogModelId: 'deepseek/deepseek-v3',
-      provider: 'deepseek',
-      shortLabel: 'R1',
-      displayName: 'DeepSeek-R1',
-      pinnedModel: 'deepseek-reasoner-r1-0528',
+      id: 'google/gemini-2.5-pro',
+      catalogModelId: 'google/gemini-2.5-pro',
+      provider: 'google',
+      shortLabel: '2.5 Pro',
+      displayName: 'Gemini 2.5 Pro',
+      pinnedModel: 'gemini-2.5-pro-20250506',
       tier: 'flagship',
     },
     {
-      id: 'deepseek/deepseek-v3',
-      catalogModelId: 'deepseek/deepseek-v3',
-      provider: 'deepseek',
-      shortLabel: 'V3',
-      displayName: 'DeepSeek-V3',
-      pinnedModel: 'deepseek-chat-v3-0324',
+      id: 'google/gemini-2.5-flash',
+      catalogModelId: 'google/gemini-2.5-pro',
+      provider: 'google',
+      shortLabel: '2.5 Flash',
+      displayName: 'Gemini 2.5 Flash',
+      pinnedModel: 'gemini-2.5-flash-20250520',
       tier: 'balanced',
     },
     {
-      id: 'deepseek/deepseek-coder',
-      catalogModelId: 'deepseek/deepseek-v3',
-      provider: 'deepseek',
-      shortLabel: 'Coder',
-      displayName: 'DeepSeek-Coder-V2',
-      pinnedModel: 'deepseek-coder-v2-0724',
+      id: 'google/gemini-2.0-flash',
+      catalogModelId: 'google/gemini-2.5-pro',
+      provider: 'google',
+      shortLabel: '2.0 Flash',
+      displayName: 'Gemini 2.0 Flash',
+      pinnedModel: 'gemini-2.0-flash-20250205',
       tier: 'specialized',
     },
     {
-      id: 'deepseek/deepseek-lite',
-      catalogModelId: 'deepseek/deepseek-v3',
-      provider: 'deepseek',
-      shortLabel: 'V3-Lite',
-      displayName: 'DeepSeek-V3-Lite',
-      pinnedModel: 'deepseek-chat-v3-lite',
+      id: 'google/gemini-2.5-flash-lite',
+      catalogModelId: 'google/gemini-2.5-pro',
+      provider: 'google',
+      shortLabel: '2.5 Lite',
+      displayName: 'Gemini 2.5 Flash-Lite',
+      pinnedModel: 'gemini-2.5-flash-lite-20250617',
       tier: 'fast',
     },
   ],
@@ -199,7 +199,7 @@ export function defaultModelForAgent(agentId: string, provider: ModelProviderId)
     case 'architect-prime':
       return flagship;
     case 'codecraft':
-      return provider === 'deepseek' ? specialized : balanced;
+      return balanced;
     case 'secops-vanguard':
       return provider === 'anthropic' ? balanced : flagship;
     case 'docuforge':
@@ -400,7 +400,7 @@ export function resolveActiveProvider(
   if (agents && agents.length > 0) {
     const leadPrimary = agents[0]!.config.model.primary;
     if (leadPrimary.startsWith('openai/')) return 'openai';
-    if (leadPrimary.startsWith('deepseek/')) return 'deepseek';
+    if (leadPrimary.startsWith('google/')) return 'google';
     if (leadPrimary.startsWith('anthropic/')) return 'anthropic';
   }
 

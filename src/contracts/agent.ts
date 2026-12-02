@@ -5,7 +5,7 @@ export const MODEL_IDS = [
   'anthropic/claude-opus',
   'anthropic/claude-sonnet',
   'anthropic/claude-haiku',
-  'deepseek/deepseek-v3',
+  'google/gemini-2.5-pro',
   'openai/gpt-4o',
 ] as const;
 export const ModelIdSchema = z.enum(MODEL_IDS);
@@ -13,7 +13,7 @@ export type ModelId = z.infer<typeof ModelIdSchema>;
 
 export const ModelCatalogEntrySchema = z.object({
   id: ModelIdSchema,
-  provider: z.enum(['anthropic', 'deepseek', 'openai']),
+  provider: z.enum(['anthropic', 'google', 'openai']),
   displayName: z.string(),
   pinnedModel: z.string(),
   contextWindow: z.number().int(),
@@ -128,7 +128,7 @@ export const ActivateVersionRequestSchema = z.object({ version: z.number().int()
 export type ActivateVersionRequest = z.infer<typeof ActivateVersionRequestSchema>;
 
 export const ProviderStatSchema = z.object({
-  id: z.enum(['anthropic', 'openai', 'deepseek']),
+  id: z.enum(['anthropic', 'openai', 'google']),
   name: z.string(),
   status: z.enum(['online', 'degraded', 'offline']),
   p50LatencyMs: z.number().int(),

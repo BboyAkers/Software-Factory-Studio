@@ -17,7 +17,7 @@ describe('providerModels — dynamic fleet model loading by provider', () => {
     resetProviderGatewayStore();
   });
 
-  it('loads distinct model lineups for Anthropic, OpenAI, and DeepSeek', () => {
+  it('loads distinct model lineups for Anthropic, OpenAI, and Google Gemini', () => {
     expect(getModelsForProvider('anthropic').map((m) => m.shortLabel)).toEqual([
       'Opus',
       'Sonnet',
@@ -30,11 +30,11 @@ describe('providerModels — dynamic fleet model loading by provider', () => {
       'GPT-4o',
       '4o-mini',
     ]);
-    expect(getModelsForProvider('deepseek').map((m) => m.shortLabel)).toEqual([
-      'R1',
-      'V3',
-      'Coder',
-      'V3-Lite',
+    expect(getModelsForProvider('google').map((m) => m.shortLabel)).toEqual([
+      '2.5 Pro',
+      '2.5 Flash',
+      '2.0 Flash',
+      '2.5 Lite',
     ]);
   });
 
@@ -56,21 +56,21 @@ describe('providerModels — dynamic fleet model loading by provider', () => {
     }
   });
 
-  it('dynamically switches available models and agent assignments when DeepSeek key is saved', () => {
-    activateProviderForProject('proj-1', 'deepseek');
+  it('dynamically switches available models and agent assignments when Google Gemini key is saved', () => {
+    activateProviderForProject('proj-1', 'google');
     const state = providerGatewayStore.get();
 
-    expect(resolveActiveProvider('proj-1', undefined, undefined, state)).toBe('deepseek');
+    expect(resolveActiveProvider('proj-1', undefined, undefined, state)).toBe('google');
     const selected = state.selectedModelByProject['proj-1']!;
-    expect(selected['architect-prime']).toBe('deepseek/deepseek-r1');
-    expect(selected['codecraft']).toBe('deepseek/deepseek-coder');
-    expect(selected['gatekeeper']).toBe('deepseek/deepseek-v3');
-    expect(selected['secops-vanguard']).toBe('deepseek/deepseek-r1');
-    expect(selected['docuforge']).toBe('deepseek/deepseek-lite');
-    expect(selected['sentrywatch']).toBe('deepseek/deepseek-v3');
+    expect(selected['architect-prime']).toBe('google/gemini-2.5-pro');
+    expect(selected['codecraft']).toBe('google/gemini-2.5-flash');
+    expect(selected['gatekeeper']).toBe('google/gemini-2.5-flash');
+    expect(selected['secops-vanguard']).toBe('google/gemini-2.5-pro');
+    expect(selected['docuforge']).toBe('google/gemini-2.5-flash-lite');
+    expect(selected['sentrywatch']).toBe('google/gemini-2.5-flash');
 
     for (const id of KNOWN_AGENT_IDS) {
-      expect(PROVIDER_MODELS.deepseek.some((m) => m.id === selected[id])).toBe(true);
+      expect(PROVIDER_MODELS.google.some((m) => m.id === selected[id])).toBe(true);
     }
   });
 

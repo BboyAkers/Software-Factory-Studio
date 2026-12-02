@@ -18,7 +18,7 @@ The Settings & Governance feature configures external infrastructure connectors,
     - `GitHubWebhookSection.tsx`: Colocated webhook URL copy/ping verification section and active event subscriptions.
     - `GitHubFooterSections.tsx`: Mainline branch protection note.
     - `GitHubEmptyState.tsx`: Disconnected empty state call-to-action.
-  - `ModelProviderKeysCard.tsx`: Compact `// MODEL ACCESS` card for selecting an LLM provider (Anthropic, OpenAI, DeepSeek) and saving a write-only API key to the project vault.
+  - `ModelProviderKeysCard.tsx`: Compact `// MODEL ACCESS` card for selecting an LLM provider (Anthropic, OpenAI, Google Gemini) and saving a write-only API key to the project vault.
   - `ConnectGitHubModal.tsx`: Complete repository onboarding modal implementing §13.1 steps (target repo, fine-grained PAT, branch & budget, governance toggles, and live preflight diagnostics).
   - `PauseGitHubConfirmDialog.tsx`: Confirmation dialog for pausing GitHub integration with clear explanation of active workpack impact.
   - `GitHubIcon.tsx`: Official SVG mark for GitHub.

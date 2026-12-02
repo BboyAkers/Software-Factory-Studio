@@ -39,14 +39,14 @@ export const MODEL_CATALOG: readonly ModelCatalogEntry[] = [
     outputPerMTokUsdMicros: usd(4),
   },
   {
-    id: 'deepseek/deepseek-v3',
-    provider: 'deepseek',
-    displayName: 'DeepSeek-V3',
-    pinnedModel: 'deepseek-chat-v3-0324',
-    contextWindow: 128_000,
-    inputPerMTokUsdMicros: usd(0.27),
-    cachedInputPerMTokUsdMicros: usd(0.07),
-    outputPerMTokUsdMicros: usd(1.1),
+    id: 'google/gemini-2.5-pro',
+    provider: 'google',
+    displayName: 'Gemini 2.5 Pro',
+    pinnedModel: 'gemini-2.5-pro-20250506',
+    contextWindow: 1_000_000,
+    inputPerMTokUsdMicros: usd(1.25),
+    cachedInputPerMTokUsdMicros: usd(0.31),
+    outputPerMTokUsdMicros: usd(10),
   },
   {
     id: 'openai/gpt-4o',
@@ -87,7 +87,7 @@ export const tokensFor = (usdMicros: number, id: ModelId): number => Math.round(
 export const PROVIDERS = [
   { id: 'anthropic', name: 'Anthropic', p50: 820, p95: 2140, errorRate: 0.003 },
   { id: 'openai', name: 'OpenAI', p50: 690, p95: 1760, errorRate: 0.004 },
-  { id: 'deepseek', name: 'DeepSeek', p50: 960, p95: 2780, errorRate: 0.009 },
+  { id: 'google', name: 'Google Gemini', p50: 740, p95: 1890, errorRate: 0.004 },
 ] as const;
 
 /** Median latency of one model, before jitter. */
@@ -95,7 +95,7 @@ export const MODEL_P50_MS: Record<ModelId, number> = {
   'anthropic/claude-opus': 1480,
   'anthropic/claude-sonnet': 820,
   'anthropic/claude-haiku': 410,
-  'deepseek/deepseek-v3': 960,
+  'google/gemini-2.5-pro': 740,
   'openai/gpt-4o': 690,
 };
 
@@ -275,7 +275,7 @@ export const AGENT_SPECS: readonly AgentSpec[] = [
       id: 'codecraft',
       role: 'Full-stack code synthesis',
       stage: 3,
-      model: { primary: 'anthropic/claude-sonnet', fallbacks: ['deepseek/deepseek-v3', 'openai/gpt-4o'], reasoningEffort: 'High', temperature: 0.2, maxOutputTokens: 16_000 },
+      model: { primary: 'anthropic/claude-sonnet', fallbacks: ['google/gemini-2.5-pro', 'openai/gpt-4o'], reasoningEffort: 'High', temperature: 0.2, maxOutputTokens: 16_000 },
       systemPrompt: prompt([
         'You are CodeCraft, the code synthesis engineer of Synthetix Factory OS.',
         'You implement one workpack at a time, on its own branch, against the locked contracts attached to it.',
@@ -315,7 +315,7 @@ export const AGENT_SPECS: readonly AgentSpec[] = [
       id: 'gatekeeper',
       role: 'Verification gates and test review',
       stage: 4,
-      model: { primary: 'anthropic/claude-sonnet', fallbacks: ['anthropic/claude-haiku', 'deepseek/deepseek-v3'], reasoningEffort: 'Medium', temperature: 0.1, maxOutputTokens: 8_000 },
+      model: { primary: 'anthropic/claude-sonnet', fallbacks: ['anthropic/claude-haiku', 'google/gemini-2.5-pro'], reasoningEffort: 'Medium', temperature: 0.1, maxOutputTokens: 8_000 },
       systemPrompt: prompt([
         'You are GateKeeper, the verification engineer of Synthetix Factory OS.',
         'You decide whether a workpack’s branch may move on, by running the gates and reading the results honestly.',
@@ -355,7 +355,7 @@ export const AGENT_SPECS: readonly AgentSpec[] = [
       id: 'secops-vanguard',
       role: 'Security scanning and veto',
       stage: 4,
-      model: { primary: 'anthropic/claude-sonnet', fallbacks: ['openai/gpt-4o', 'deepseek/deepseek-v3'], reasoningEffort: 'High', temperature: 0.1, maxOutputTokens: 8_000 },
+      model: { primary: 'anthropic/claude-sonnet', fallbacks: ['openai/gpt-4o', 'google/gemini-2.5-pro'], reasoningEffort: 'High', temperature: 0.1, maxOutputTokens: 8_000 },
       systemPrompt: prompt([
         'You are SecOps-Vanguard, the security reviewer of Synthetix Factory OS, with the right to veto a merge.',
         'You scan every workpack with Semgrep, a secrets scan and an SBOM and CVE scan, and you apply the project’s license policy.',

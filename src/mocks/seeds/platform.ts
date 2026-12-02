@@ -307,7 +307,7 @@ function seedIntegrations(ps: ProjectState, populated: boolean, now: number): In
     },
     provider('anthropic', 'Anthropic', 'Claude Opus, Sonnet and Haiku · pinned releases'),
     provider('openai', 'OpenAI', 'GPT-4o · pinned release'),
-    provider('deepseek', 'DeepSeek', 'DeepSeek-V3 · pinned release'),
+    provider('google', 'Google Gemini', 'Gemini 2.5 Pro & Flash · pinned releases'),
     {
       id: 'semgrep',
       name: 'Semgrep',

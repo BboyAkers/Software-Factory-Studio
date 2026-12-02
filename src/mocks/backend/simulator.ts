@@ -193,7 +193,7 @@ export function runTurn(ps: ProjectState, wp: Workpack, run: Run, scratch: RunSc
   if (rng.chance(0.03)) {
     const codecraft = ps.agents.find((a) => a.id === 'codecraft');
     if (codecraft) codecraft.failovers24h += 1;
-    emitLog(ps, run.id, 'warn', '[LLM]', 'anthropic/claude-sonnet exceeded the 60 s first-token window; failing over to deepseek/deepseek-v3.');
+    emitLog(ps, run.id, 'warn', '[LLM]', 'anthropic/claude-sonnet exceeded the 60 s first-token window; failing over to google/gemini-2.5-pro.');
   }
   emit(ps, { type: 'workpack.progress', workpackId: wp.id, completeness: wp.completeness, linesAdded: wp.linesAdded, linesRemoved: wp.linesRemoved, attempt: wp.attempt });
 

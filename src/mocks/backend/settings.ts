@@ -24,7 +24,7 @@ type Change = { from: unknown; to: unknown };
 // Integrations (spec §10.2, §13)
 // ---------------------------------------------------------------------------
 
-const PROVIDER_IDS: readonly string[] = ['anthropic', 'openai', 'deepseek'];
+const PROVIDER_IDS: readonly string[] = ['anthropic', 'openai', 'google'];
 
 export function integrationById(ps: ProjectState, id: string): Integration {
   const integration = ps.integrations.find((i) => i.id === id);
@@ -104,9 +104,9 @@ function syncFleetProviderModels(ps: ProjectState, providerId: string): void {
     if (!active) continue;
     if (providerId === 'openai') {
       active.config.model.primary = 'openai/gpt-4o';
-      active.config.model.fallbacks = ['anthropic/claude-sonnet', 'deepseek/deepseek-v3'];
-    } else if (providerId === 'deepseek') {
-      active.config.model.primary = 'deepseek/deepseek-v3';
+      active.config.model.fallbacks = ['anthropic/claude-sonnet', 'google/gemini-2.5-pro'];
+    } else if (providerId === 'google') {
+      active.config.model.primary = 'google/gemini-2.5-pro';
       active.config.model.fallbacks = ['anthropic/claude-sonnet', 'openai/gpt-4o'];
     } else if (providerId === 'anthropic') {
       const primary =

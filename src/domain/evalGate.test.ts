@@ -41,7 +41,7 @@ const config = (over: Partial<AgentConfig> = {}): AgentConfig => ({
   id: 'codecraft',
   role: 'Full-stack code synthesis',
   stage: 3,
-  model: { primary: 'anthropic/claude-sonnet', fallbacks: ['deepseek/deepseek-v3', 'openai/gpt-4o'], reasoningEffort: 'High', temperature: 0.3, maxOutputTokens: 8000 },
+  model: { primary: 'anthropic/claude-sonnet', fallbacks: ['google/gemini-2.5-pro', 'openai/gpt-4o'], reasoningEffort: 'High', temperature: 0.3, maxOutputTokens: 8000 },
   systemPrompt: 'You are CodeCraft.',
   tools: ['repo.read', 'fs.write'],
   autonomyPolicy: 'fully-autonomous',
@@ -56,7 +56,7 @@ describe('which config changes need an eval', () => {
     const cases: [string, AgentConfig][] = [
       ['systemPrompt', config({ systemPrompt: 'Changed.' })],
       ['model.primary', config({ model: { ...prev.model, primary: 'anthropic/claude-opus' } })],
-      ['model.fallbacks', config({ model: { ...prev.model, fallbacks: ['openai/gpt-4o', 'deepseek/deepseek-v3'] } })],
+      ['model.fallbacks', config({ model: { ...prev.model, fallbacks: ['openai/gpt-4o', 'google/gemini-2.5-pro'] } })],
       ['model.reasoningEffort', config({ model: { ...prev.model, reasoningEffort: 'Max' } })],
       ['model.temperature', config({ model: { ...prev.model, temperature: 0.5 } })],
       ['tools', config({ tools: ['repo.read'] })],

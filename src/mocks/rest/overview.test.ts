@@ -162,8 +162,8 @@ describe('system health', () => {
   it('shows the same three providers as the fleet stats', async () => {
     const stats = (await w.call<FleetStats>('GET', '/fleet/stats')).body;
     expect((await health()).providers).toEqual(stats.providers);
-    await w.call('PATCH', '/integrations/deepseek', { role: 'admin', body: { enabled: false } });
-    expect((await health()).providers.find((p) => p.id === 'deepseek')!.status).toBe('offline');
+    await w.call('PATCH', '/integrations/google', { role: 'admin', body: { enabled: false } });
+    expect((await health()).providers.find((p) => p.id === 'google')!.status).toBe('offline');
   });
 
   it('has twelve warm sandboxes when nothing runs', async () => {
