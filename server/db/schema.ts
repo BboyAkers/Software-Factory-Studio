@@ -264,6 +264,27 @@ export function createSchema(db: DatabaseSync): void {
       createdAt INTEGER NOT NULL
     );
 
+    -- Encrypted LLM Provider API Keys (server-side only, never sent to browser)
+    CREATE TABLE IF NOT EXISTS provider_secrets (
+      projectId TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+      providerId TEXT NOT NULL,
+      encryptedKey TEXT NOT NULL,
+      iv TEXT NOT NULL,
+      authTag TEXT NOT NULL,
+      keyHint TEXT NOT NULL,
+      updatedAt TEXT NOT NULL,
+      PRIMARY KEY (projectId, providerId)
+    );
+
+    -- Active Provider Gateway, Live Fetched Models, and Per-Agent Model Bindings
+    CREATE TABLE IF NOT EXISTS provider_gateway (
+      projectId TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,
+      activeProvider TEXT NOT NULL,
+      modelsByProviderJson TEXT NOT NULL DEFAULT '{}',
+      agentModelsJson TEXT NOT NULL DEFAULT '{}',
+      updatedAt TEXT NOT NULL
+    );
+
     -- Indexes for fast queries
     CREATE INDEX IF NOT EXISTS idx_workpacks_project ON workpacks(projectId);
     CREATE INDEX IF NOT EXISTS idx_workpacks_status ON workpacks(projectId, status);

@@ -160,10 +160,41 @@ export const FleetStatsSchema = z.object({
 });
 export type FleetStats = z.infer<typeof FleetStatsSchema>;
 
-/** `POST /agents/:id/run`: how many labeled issues the cycle evaluated and how many new issues it filed. */
+/** `POST /agents/:id/run`: how many labeled issues the cycle evaluated and how many new issues it filed, plus live LLM output when connected. */
 export const AgentCycleResultSchema = z.object({
   agentId: z.string(),
   processed: z.number().int(),
   filed: z.number().int(),
+  live: z.boolean().optional(),
+  provider: z.enum(['anthropic', 'openai', 'google']).optional(),
+  model: z.string().optional(),
+  output: z.string().optional(),
+  tokensUsed: z.number().int().optional(),
+  latencyMs: z.number().int().optional(),
 });
 export type AgentCycleResult = z.infer<typeof AgentCycleResultSchema>;
+
+export const ModelProviderIdSchema = z.enum(['anthropic', 'openai', 'google']);
+
+export const ProviderModelOptionSchema = z.object({
+  id: z.string(),
+  catalogModelId: ModelIdSchema,
+  provider: ModelProviderIdSchema,
+  shortLabel: z.string(),
+  displayName: z.string(),
+  pinnedModel: z.string(),
+  tier: z.enum(['flagship', 'balanced', 'specialized', 'fast']),
+});
+
+export const ProviderGatewayViewSchema = z.object({
+  activeProvider: ModelProviderIdSchema,
+  configuredProviders: z.array(ModelProviderIdSchema),
+  modelsByProvider: z.object({
+    anthropic: z.array(ProviderModelOptionSchema),
+    openai: z.array(ProviderModelOptionSchema),
+    google: z.array(ProviderModelOptionSchema),
+  }),
+  agentModels: z.record(z.string(), z.string()),
+  liveConnected: z.boolean(),
+});
+export type ProviderGatewayView = z.infer<typeof ProviderGatewayViewSchema>;

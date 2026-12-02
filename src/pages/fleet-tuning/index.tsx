@@ -3,17 +3,19 @@ import { usePageTitle } from '../../app/usePageTitle';
 import { AppLink } from '../../app/nav';
 import { toast } from '../../app/toast';
 import { Page, PageHeader } from '../../components/layout/Page';
-import { Badge, Button, Card, ErrorState, Skeleton, StatusDot } from '../../components/ui';
-import { useAgents, useIntegrations, useProjectId } from '../../api/queries';
+import { Badge, Button, Card, ErrorState, Icon, IconButton, Skeleton, StatusDot } from '../../components/ui';
+import { write } from '../../api/endpoints';
+import { isQueued, useApiMutation } from '../../api/mutations';
+import { useAgents, useIntegrations, useProjectId, useProviderGatewayQuery } from '../../api/queries';
 import { useCan } from '../../app/session';
 import { useNow } from '../../app/useNow';
 import { connectionStore, deriveConnection } from '../../api/state';
-import type { Agent, AgentConfig } from '../../contracts';
+import type { Agent, AgentConfig, AgentCycleResult, ProviderGatewayView } from '../../contracts';
+import { keys } from '../../domain/queryKeys';
 import {
   PROVIDER_META,
   commitSavedModelsForProject,
   defaultModelForAgent,
-  findProviderModelOption,
   getModelsForProvider,
   resolveActiveProvider,
   selectAgentModelForProject,
@@ -55,13 +57,19 @@ const LOADING_FLEET_SKELETON = (
   </div>
 );
 
+interface LiveRunResultState {
+  agentName: string;
+  result: AgentCycleResult;
+}
+
 export default function FleetTuningPage() {
   usePageTitle('Fleet & Tuning');
 
   const projectId = useProjectId();
   const { data: agents, isLoading, error, refetch } = useAgents();
   const { data: integrations } = useIntegrations();
-  const gatewayState = useProviderGateway();
+  const { data: serverGateway } = useProviderGatewayQuery();
+  const localGatewayState = useProviderGateway();
 
   const canTune = useCan('agent.tune');
   const canRun = useCan('agent.run');
@@ -71,69 +79,75 @@ export default function FleetTuningPage() {
 
   const runMutation = useRunAgentMutation();
   const saveMutation = useSaveAgentConfigMutation();
+  const updateGatewayMutation = useApiMutation<
+    { activeProvider?: 'anthropic' | 'openai' | 'google'; agentModels?: Record<string, string> },
+    ProviderGatewayView
+  >({
+    call: (body) => write.providerGateway.update(body),
+    invalidate: (p) => [keys.providerGateway(p), keys.agents(p), keys.fleetStats(p)],
+    errorToast: false,
+  });
 
   const [runningAgentId, setRunningAgentId] = useState<string | null>(null);
   const [tuningAgent, setTuningAgent] = useState<Agent | null>(null);
   const [isSavingPreferences, setIsSavingPreferences] = useState(false);
+  const [lastLiveRun, setLastLiveRun] = useState<LiveRunResultState | null>(null);
 
-  // Dynamically resolve active provider from Settings key rotation or project integrations
+  // Dynamically resolve active provider from server gateway (or fallback store in mock mode)
   const activeProvider = useMemo(
-    () => resolveActiveProvider(projectId, integrations, agents, gatewayState),
-    [projectId, integrations, agents, gatewayState],
+    () =>
+      serverGateway?.activeProvider ??
+      resolveActiveProvider(projectId, integrations, agents, localGatewayState),
+    [serverGateway?.activeProvider, projectId, integrations, agents, localGatewayState],
   );
 
-  const availableModels = useMemo(
-    () => getModelsForProvider(activeProvider),
-    [activeProvider],
-  );
+  const liveConnected = serverGateway?.liveConnected ?? false;
+
+  const availableModels = useMemo(() => {
+    const fromServer = serverGateway?.modelsByProvider[activeProvider];
+    if (fromServer && fromServer.length > 0) return fromServer;
+    return getModelsForProvider(activeProvider);
+  }, [serverGateway?.modelsByProvider, activeProvider]);
 
   const providerMeta = PROVIDER_META[activeProvider];
 
-  // Current selected model option ID per agent for the active provider
-  const modelPreferences = useMemo(() => {
-    const map: Record<string, string> = {};
-    if (!agents) return map;
-    const storedMap = gatewayState.selectedModelByProject[projectId] ?? {};
-    for (const a of agents) {
-      const candidate = storedMap[a.id];
-      const validInProvider =
-        candidate && availableModels.some((m) => m.id === candidate);
-      if (validInProvider) {
-        map[a.id] = candidate;
-      } else if (
-        activeProvider === 'anthropic' &&
-        availableModels.some((m) => m.id === a.config.model.primary)
-      ) {
-        map[a.id] = a.config.model.primary;
-      } else {
-        map[a.id] = defaultModelForAgent(a.id, activeProvider).id;
-      }
-    }
-    return map;
-  }, [agents, gatewayState.selectedModelByProject, projectId, availableModels, activeProvider]);
-
-  // Saved baseline model option ID per agent for the active provider
+  // Saved baseline model option ID per agent (server gateway first, then local fallback)
   const savedPreferences = useMemo(() => {
     const map: Record<string, string> = {};
     if (!agents) return map;
-    const storedSaved = gatewayState.savedModelByProject[projectId] ?? {};
+    const serverMap = serverGateway?.agentModels ?? {};
+    const localSaved = localGatewayState.savedModelByProject[projectId] ?? {};
     for (const a of agents) {
-      const candidate = storedSaved[a.id];
-      const validInProvider =
-        candidate && availableModels.some((m) => m.id === candidate);
-      if (validInProvider) {
-        map[a.id] = candidate;
-      } else if (
-        activeProvider === 'anthropic' &&
-        availableModels.some((m) => m.id === a.config.model.primary)
-      ) {
-        map[a.id] = a.config.model.primary;
+      const serverChoice = serverMap[a.id];
+      const localChoice = localSaved[a.id];
+      if (serverChoice && availableModels.some((m) => m.id === serverChoice)) {
+        map[a.id] = serverChoice;
+      } else if (localChoice && availableModels.some((m) => m.id === localChoice)) {
+        map[a.id] = localChoice;
       } else {
-        map[a.id] = defaultModelForAgent(a.id, activeProvider).id;
+        const tier = defaultModelForAgent(a.id, activeProvider).tier;
+        const match = availableModels.find((m) => m.tier === tier) ?? availableModels[0]!;
+        map[a.id] = match.id;
       }
     }
     return map;
-  }, [agents, gatewayState.savedModelByProject, projectId, availableModels, activeProvider]);
+  }, [agents, serverGateway?.agentModels, localGatewayState.savedModelByProject, projectId, availableModels, activeProvider]);
+
+  // Current selected model option ID per agent (local unsaved edits override saved baseline)
+  const modelPreferences = useMemo(() => {
+    const map: Record<string, string> = {};
+    if (!agents) return map;
+    const localSelected = localGatewayState.selectedModelByProject[projectId] ?? {};
+    for (const a of agents) {
+      const candidate = localSelected[a.id];
+      if (candidate && availableModels.some((m) => m.id === candidate)) {
+        map[a.id] = candidate;
+      } else {
+        map[a.id] = savedPreferences[a.id] ?? availableModels[0]!.id;
+      }
+    }
+    return map;
+  }, [agents, localGatewayState.selectedModelByProject, projectId, availableModels, savedPreferences]);
 
   const leadAgent = useMemo(() => {
     if (!agents || agents.length === 0) return undefined;
@@ -174,7 +188,8 @@ export default function FleetTuningPage() {
         committed[a.id] = chosenId;
 
         if (chosenId !== savedPreferences[a.id]) {
-          const modelOption = findProviderModelOption(activeProvider, chosenId, a.id);
+          const modelOption =
+            availableModels.find((m) => m.id === chosenId) ?? availableModels[0]!;
           if (modelOption.catalogModelId !== a.config.model.primary) {
             const fallbacks = a.config.model.fallbacks.filter(
               (f) => f !== modelOption.catalogModelId,
@@ -198,9 +213,14 @@ export default function FleetTuningPage() {
         }
       }
 
+      await updateGatewayMutation.mutateAsync({
+        activeProvider,
+        agentModels: committed,
+      });
+
       commitSavedModelsForProject(projectId, committed);
       if (!mutatedBackend) {
-        toast.success(`Saved ${providerMeta.name} model preferences for the agent fleet.`);
+        toast.success(`Saved ${providerMeta.name} model bindings for the agent fleet.`);
       }
     } finally {
       setIsSavingPreferences(false);
@@ -209,9 +229,23 @@ export default function FleetTuningPage() {
 
   const handleRunAgent = async (agentId: string) => {
     if (!canRun.allowed || isOffline) return;
+    const targetAgent = agents?.find((a) => a.id === agentId);
+    const selectedOptionId = modelPreferences[agentId];
+    const selectedOption =
+      availableModels.find((m) => m.id === selectedOptionId) ?? availableModels[0];
+
     setRunningAgentId(agentId);
     try {
-      await runMutation.mutateAsync(agentId);
+      const res = await runMutation.mutateAsync({
+        agentId,
+        model: selectedOption?.pinnedModel,
+      });
+      if (!isQueued(res) && res.live && res.output) {
+        setLastLiveRun({
+          agentName: targetAgent?.name ?? agentId,
+          result: res,
+        });
+      }
     } finally {
       setRunningAgentId(null);
     }
@@ -241,6 +275,10 @@ export default function FleetTuningPage() {
     }
 
     const optionId = selectedModelOptionId ?? updatedConfig.model.primary;
+    await updateGatewayMutation.mutateAsync({
+      activeProvider,
+      agentModels: { ...modelPreferences, [agentId]: optionId },
+    });
     commitSavedModelsForProject(projectId, { [agentId]: optionId });
   };
 
@@ -261,8 +299,10 @@ export default function FleetTuningPage() {
             <Badge tone="purple" icon="hub">
               {agents?.length ?? 6} Specialists
             </Badge>
-            <Badge tone="info" icon="key">
-              {providerMeta.name} · {availableModels.map((m) => m.shortLabel).join(' / ')}
+            <Badge tone={liveConnected ? 'success' : 'warning'} icon="key">
+              {liveConnected
+                ? `Live · ${providerMeta.name}`
+                : `No Live Key · ${providerMeta.name}`}
             </Badge>
             {unsavedCount > 0 ? (
               <Badge tone="warning" icon="pending">
@@ -301,19 +341,58 @@ export default function FleetTuningPage() {
 
         <div className="flex items-center gap-3 text-[12px] text-on-surface-muted">
           <div className="flex items-center gap-1.5">
-            <StatusDot tone="success" />
+            <StatusDot tone={liveConnected ? 'success' : 'warning'} />
             <span>
-              Loaded {availableModels.length} {providerMeta.name} models ({availableModels.map((m) => m.shortLabel).join(', ')})
+              {liveConnected
+                ? `Connected to live ${providerMeta.name} API (${availableModels.map((m) => m.shortLabel).join(', ')})`
+                : `No live API key saved — add a key in Settings to connect agents`}
             </span>
           </div>
           <AppLink
             to="settings"
             className="text-brand hover:underline font-medium"
           >
-            Change provider in Settings
+            {liveConnected ? 'Manage API keys' : 'Add API key in Settings'}
           </AppLink>
         </div>
       </div>
+
+      {/* Live LLM Response Banner (shown after clicking Run live on any agent) */}
+      {lastLiveRun && (
+        <Card className="mb-5 border-fluent-success/30 bg-surface-card p-4">
+          <div className="flex items-start justify-between gap-3">
+            <div className="flex items-center gap-2 flex-wrap">
+              <Icon name="bolt" size={18} className="text-fluent-success" />
+              <span className="text-[13px] font-semibold text-white">
+                {lastLiveRun.agentName} — Live Response
+              </span>
+              {lastLiveRun.result.model && (
+                <Badge tone="success" mono>
+                  {lastLiveRun.result.model}
+                </Badge>
+              )}
+              {lastLiveRun.result.latencyMs !== undefined && (
+                <Badge tone="neutral" mono>
+                  {lastLiveRun.result.latencyMs} ms
+                </Badge>
+              )}
+              {lastLiveRun.result.tokensUsed !== undefined && (
+                <Badge tone="neutral" mono>
+                  {lastLiveRun.result.tokensUsed} tokens
+                </Badge>
+              )}
+            </div>
+            <IconButton
+              icon="close"
+              label="Dismiss live output"
+              onClick={() => setLastLiveRun(null)}
+            />
+          </div>
+          <div className="mt-3 rounded-lg border border-fluent-border bg-black/30 p-3 font-mono text-[12px] leading-relaxed text-on-surface whitespace-pre-wrap">
+            {lastLiveRun.result.output}
+          </div>
+        </Card>
+      )}
 
       {/* Main Hierarchy Tree View */}
       {isLoading ? (
@@ -337,6 +416,7 @@ export default function FleetTuningPage() {
           onRunAgent={(id) => void handleRunAgent(id)}
           onEditPrompt={(a) => setTuningAgent(a)}
           runningAgentId={runningAgentId}
+          liveConnected={liveConnected}
           canRunAllowed={canRun.allowed}
           canTuneAllowed={canTune.allowed}
           isOffline={isOffline}

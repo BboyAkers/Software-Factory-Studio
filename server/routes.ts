@@ -10,6 +10,7 @@ import {
   CreateWorkpackRequestSchema,
   GateIdSchema,
   LogLevelSchema,
+  ModelProviderIdSchema,
   type Me,
   type PipelineToggle,
   PreviewRequestSchema,
@@ -24,9 +25,16 @@ import {
   type Priority,
   type Workpack,
 } from '../src/contracts';
+import {
+  PROVIDER_META,
+  PROVIDER_ORDER,
+  defaultModelForAgent,
+  type ModelProviderId,
+} from '../src/domain/providerModels';
 import { can, requiredRole, type Capability } from '../src/domain/rbac';
 import {
   activateVersion,
+  activeVersionOf,
   agentById,
   agentViewOf,
   agentViews,
@@ -45,7 +53,7 @@ import { dispatchEpic, epicDetail, epicList, intakeList, pipelineStatus, preview
 import { diffView, fileContent, humanSave } from '../src/mocks/backend/files';
 import { healthView, latestBenchmark, overviewMetrics, startBenchmark } from '../src/mocks/backend/overview';
 import { contractsFor, gatesView, promoteWorkpack, releaseView, reproBundle, unlockContract } from '../src/mocks/backend/quality';
-import { budgetView, nowIso, nowMs, pageOf } from '../src/mocks/backend/runtime';
+import { budgetView, emit, nowIso, nowMs, pageOf, recordAudit, setAgentStatus } from '../src/mocks/backend/runtime';
 import { searchProject } from '../src/mocks/backend/search';
 import {
   deleteVaultKey,
@@ -91,6 +99,13 @@ import {
 import { ApiProblem, checkIfMatch, conflict, forbiddenFor, invalid, parseAuth, parseMockToken, requireCapability } from '../src/mocks/http';
 import { getIdempotency, saveIdempotency, saveProject } from './db/sync';
 import { compileRoute, handleCors, readRequestBody, sendJson, sendProblem, type CompiledRoute, type ServerRouteOptions } from './http';
+import { invokeLiveModel, verifyAndFetchProviderModels } from './llm/client';
+import {
+  getProviderGatewayView,
+  getProviderSecret,
+  saveProviderGateway,
+  saveProviderSecret,
+} from './llm/vault';
 
 const emailFor = (name: string): string => `${name.toLowerCase().replace(/[^a-z0-9]+/g, '.').replace(/^\.|\.$/g, '') || 'user'}@example.dev`;
 const PRIORITY_CODES: Record<string, Priority> = { P0: 'P0 Blocker', P1: 'P1 High', P2: 'P2 Normal' };
@@ -716,7 +731,105 @@ export function buildRouteRegistry(): ServerRouteOptions[] {
       method: 'POST',
       pattern: '/agents/:id/run',
       capability: 'agent.run',
-      handler: ({ ps, actor, params }) => runAgentCycle(ps, agentById(ps, params.id ?? ''), actor),
+      handler: async ({ ps, actor, params, body, db }) => {
+        const agent = agentById(ps, params.id ?? '');
+        const reqBody = (body && typeof body === 'object' ? body : {}) as {
+          model?: string;
+          prompt?: string;
+        };
+
+        const gateway = getProviderGatewayView(db, ps.project.id);
+        const activeProvider = gateway.activeProvider;
+        const apiKey = getProviderSecret(db, ps.project.id, activeProvider);
+
+        // If no live API key is saved for the active provider, fall back to simulated intake cycle
+        if (!apiKey) {
+          if (!agent.canRunNow) {
+            throw conflict(
+              'provider_key_required',
+              `Save a ${PROVIDER_META[activeProvider].name} API key in Settings to run ${agent.name} live.`,
+            );
+          }
+          const sim = runAgentCycle(ps, agent, actor);
+          return { ...sim, live: false };
+        }
+
+        // Resolve exact pinned live model for this agent
+        const lineup = gateway.modelsByProvider[activeProvider];
+        const requestedOptionId = reqBody.model ?? gateway.agentModels[agent.id];
+        const boundOption =
+          lineup.find((m) => m.id === requestedOptionId || m.pinnedModel === requestedOptionId) ??
+          lineup.find((m) => m.tier === defaultModelForAgent(agent.id, activeProvider).tier) ??
+          lineup[0]!;
+
+        const activeVersion = activeVersionOf(agent);
+        const openWorkpacks = ps.workpacks.filter(
+          (w) => !w.archived && !['done', 'failed', 'cancelled'].includes(w.status),
+        );
+        const openEpics = ps.epics.filter((e) => !['completed', 'failed', 'cancelled'].includes(e.status));
+
+        const defaultUserPrompt = [
+          `Repository: ${ps.project.repo} (branch: ${ps.project.defaultBranch})`,
+          `Active Epics (${openEpics.length}): ${openEpics.slice(0, 3).map((e) => `${e.id} "${e.title}" [${e.status}]`).join('; ') || 'none'}`,
+          `Active Workpacks (${openWorkpacks.length}): ${openWorkpacks.slice(0, 5).map((w) => `${w.id} "${w.title}" [${w.status}, ${w.priority}]`).join('; ') || 'none'}`,
+          '',
+          `Perform a concise live readiness & triage check in your role as ${agent.name} (${agent.role}). Summarize your top 2-3 immediate actions or observations for this repository in under 120 words.`,
+        ].join('\n');
+
+        const prevStatus = agent.status;
+        setAgentStatus(ps, agent.id, 'working');
+
+        try {
+          const liveResult = await invokeLiveModel({
+            provider: activeProvider,
+            apiKey,
+            model: boundOption.pinnedModel,
+            systemPrompt: activeVersion.config.systemPrompt,
+            userPrompt: reqBody.prompt?.trim() || defaultUserPrompt,
+            temperature: activeVersion.config.model.temperature,
+            maxOutputTokens: 512,
+          });
+
+          agent.tokens24h += liveResult.totalTokens;
+          let processed = 1;
+          let filed = 0;
+
+          if (agent.canRunNow) {
+            try {
+              const cycle = runAgentCycle(ps, agent, actor);
+              processed = Math.max(1, cycle.processed);
+              filed = cycle.filed;
+            } catch {
+              // If GitHub integration is paused, still return the live LLM result
+            }
+          }
+
+          setAgentStatus(ps, agent.id, prevStatus === 'degraded' ? 'degraded' : 'idle');
+          recordAudit(ps, actor, 'agent.live_invocation', {
+            agentId: agent.id,
+            provider: activeProvider,
+            model: liveResult.model,
+            tokens: liveResult.totalTokens,
+            latencyMs: liveResult.latencyMs,
+          });
+
+          return {
+            agentId: agent.id,
+            processed,
+            filed,
+            live: true,
+            provider: activeProvider,
+            model: liveResult.model,
+            output: liveResult.text,
+            tokensUsed: liveResult.totalTokens,
+            latencyMs: liveResult.latencyMs,
+          };
+        } catch (err) {
+          setAgentStatus(ps, agent.id, prevStatus === 'working' ? 'idle' : prevStatus);
+          const msg = err instanceof Error ? err.message : 'Live LLM request failed';
+          throw new ApiProblem(502, 'provider_invocation_failed', msg);
+        }
+      },
     },
     {
       method: 'GET',
@@ -729,11 +842,44 @@ export function buildRouteRegistry(): ServerRouteOptions[] {
       handler: () => modelCatalog(),
     },
 
-    // Settings
+    // Settings & Provider Gateway
     {
       method: 'GET',
       pattern: '/integrations',
       handler: ({ ps }) => ps.integrations,
+    },
+    {
+      method: 'GET',
+      pattern: '/providers/gateway',
+      handler: ({ ps, db }) => getProviderGatewayView(db, ps.project.id),
+    },
+    {
+      method: 'PUT',
+      pattern: '/providers/gateway',
+      capability: 'agent.tune',
+      body: z.object({
+        activeProvider: ModelProviderIdSchema.optional(),
+        agentModels: z.record(z.string(), z.string()).optional(),
+      }),
+      handler: ({ ps, body, db }) => {
+        const updated = saveProviderGateway(db, ps.project.id, {
+          ...(body.activeProvider ? { activeProvider: body.activeProvider } : {}),
+          ...(body.agentModels ? { agentModels: body.agentModels } : {}),
+        });
+        const lineup = updated.modelsByProvider[updated.activeProvider];
+        for (const agent of ps.agents) {
+          const boundId = updated.agentModels[agent.id];
+          const option = lineup.find((m) => m.id === boundId);
+          if (option) {
+            const active = activeVersionOf(agent);
+            active.config.model.primary = option.catalogModelId;
+            active.config.model.fallbacks = active.config.model.fallbacks.filter(
+              (f) => f !== option.catalogModelId,
+            );
+          }
+        }
+        return updated;
+      },
     },
     {
       method: 'PATCH',
@@ -746,16 +892,81 @@ export function buildRouteRegistry(): ServerRouteOptions[] {
       method: 'POST',
       pattern: '/integrations/:id/test',
       capability: 'integration.manage',
-      handler: ({ ps, actor, params }) => testIntegration(ps, params.id ?? '', actor),
+      handler: async ({ ps, actor, params, db }) => {
+        const id = params.id ?? '';
+        if (PROVIDER_ORDER.includes(id as ModelProviderId)) {
+          const providerId = id as ModelProviderId;
+          const integration = integrationById(ps, providerId);
+          const apiKey = getProviderSecret(db, ps.project.id, providerId);
+          if (!apiKey) {
+            return {
+              ok: false,
+              latencyMs: 0,
+              message: `No API key stored for ${integration.name} yet. Enter a key and click Save key.`,
+            };
+          }
+          const verification = await verifyAndFetchProviderModels(providerId, apiKey);
+          if (verification.ok) {
+            integration.status = 'connected';
+            integration.enabled = true;
+            integration.lastVerifiedAt = nowIso(ps.store);
+            integration.details = `${verification.models.map((m) => m.shortLabel).join(', ')} · verified API key stored server-side`;
+            saveProviderGateway(db, ps.project.id, {
+              providerModels: { provider: providerId, models: verification.models },
+            });
+            emit(ps, {
+              type: 'integration.updated',
+              integrationId: integration.id,
+              enabled: integration.enabled,
+              status: integration.status,
+            });
+          }
+          recordAudit(ps, actor, 'integration.tested', { integrationId: providerId, ok: verification.ok, live: true });
+          return {
+            ok: verification.ok,
+            latencyMs: verification.latencyMs,
+            message: verification.message,
+          };
+        }
+        return testIntegration(ps, id, actor);
+      },
     },
     {
       method: 'PUT',
       pattern: '/integrations/:id/key',
       capability: 'integration.manage',
       body: KeySchema,
-      handler: ({ ps, actor, params }) => {
-        integrationById(ps, params.id ?? '');
-        rotateProviderKey(ps, params.id ?? '', actor);
+      handler: async ({ ps, actor, params, body, db }) => {
+        const id = params.id ?? '';
+        const integration = integrationById(ps, id);
+        if (!PROVIDER_ORDER.includes(id as ModelProviderId)) {
+          throw invalid([{ path: 'id', message: `${integration.name} does not take a model-provider key.`, code: 'not_a_provider' }]);
+        }
+        const providerId = id as ModelProviderId;
+
+        // Verify the API key live against the provider and fetch its available models
+        const verification = await verifyAndFetchProviderModels(providerId, body.value);
+        if (!verification.ok) {
+          throw invalid(
+            [{ path: 'value', message: verification.message, code: 'provider_auth_failed' }],
+            verification.message,
+          );
+        }
+
+        // Encrypt & persist the API key server-side in SQLite (never returned to browser)
+        saveProviderSecret(db, ps.project.id, providerId, body.value);
+
+        // Save live fetched models & switch active fleet provider
+        saveProviderGateway(db, ps.project.id, {
+          activeProvider: providerId,
+          providerModels: { provider: providerId, models: verification.models },
+          replaceAgentModels: true,
+        });
+
+        integration.status = 'connected';
+        integration.enabled = true;
+        integration.details = `${verification.models.map((m) => m.shortLabel).join(', ')} · verified API key stored server-side`;
+        rotateProviderKey(ps, providerId, actor);
       },
     },
     {

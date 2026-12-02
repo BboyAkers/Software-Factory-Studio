@@ -66,6 +66,7 @@ export const q = {
   models: (p: string) => queryOptions({ queryKey: keys.models(p), queryFn: () => read.models(p), enabled: p !== '', staleTime: 10 * 60_000 }),
 
   integrations: (p: string) => queryOptions({ queryKey: keys.integrations(p), queryFn: () => read.integrations(p), enabled: p !== '' }),
+  providerGateway: (p: string) => queryOptions({ queryKey: keys.providerGateway(p), queryFn: () => read.providerGateway(p), enabled: p !== '' }),
   policies: (p: string) => queryOptions({ queryKey: keys.policies(p), queryFn: () => read.policies(p), enabled: p !== '' }),
   slack: (p: string) => queryOptions({ queryKey: keys.slack(p), queryFn: () => read.slack(p), enabled: p !== '' }),
   token: (p: string) => queryOptions({ queryKey: keys.token(p), queryFn: () => read.token(p), enabled: p !== '' }),
@@ -124,6 +125,7 @@ export const useFleetStats = () => useQuery(q.fleetStats(useProjectId()));
 export const useModels = () => useQuery(q.models(useProjectId()));
 
 export const useIntegrations = () => useQuery(q.integrations(useProjectId()));
+export const useProviderGatewayQuery = () => useQuery(q.providerGateway(useProjectId()));
 export const usePolicies = () => useQuery(q.policies(useProjectId()));
 export const useSlack = () => useQuery(q.slack(useProjectId()));
 export const useToken = () => useQuery(q.token(useProjectId()));

@@ -35,6 +35,7 @@ import {
   PreviewResponseSchema,
   ProjectSchema,
   ProjectTokenSchema,
+  ProviderGatewayViewSchema,
   ReasoningStepSchema,
   ReleaseSchema,
   RepositorySchema,
@@ -173,6 +174,7 @@ export const read = {
   models: (p: string) => get(p, '/models', z.array(ModelCatalogEntrySchema)),
 
   integrations: (p: string) => get(p, '/integrations', z.array(IntegrationSchema)),
+  providerGateway: (p: string) => get(p, '/providers/gateway', ProviderGatewayViewSchema),
   policies: (p: string) => get(p, '/policies', PoliciesSchema),
   slack: (p: string) => get(p, '/notifications/slack', SlackSettingsSchema),
   token: (p: string) => get(p, '/tokens', ProjectTokenSchema),
@@ -254,8 +256,14 @@ export const write = {
       call({ method: 'POST', path: `/agents/${agentId}/versions`, body: note ? { config, note } : { config }, schema: AgentConfigVersionSchema }),
     /** Promote a `passed` version, or roll back to one that was active before. */
     activate: (agentId: string, version: number) => call({ method: 'PUT', path: `/agents/${agentId}/active-version`, body: { version }, schema: AgentSchema }),
-    /** A manual intake cycle. Architect-Prime and SentryWatch only. */
-    run: (agentId: string) => call({ method: 'POST', path: `/agents/${agentId}/run`, schema: AgentCycleResultSchema }),
+    /** Runs a live LLM cycle when a provider key is connected, or a manual intake cycle in mock mode. */
+    run: (agentId: string, body?: { model?: string; prompt?: string }) =>
+      call({ method: 'POST', path: `/agents/${agentId}/run`, ...(body ? { body } : {}), schema: AgentCycleResultSchema }),
+  },
+
+  providerGateway: {
+    update: (body: { activeProvider?: 'anthropic' | 'openai' | 'google'; agentModels?: Record<string, string> }) =>
+      call({ method: 'PUT', path: '/providers/gateway', body, schema: ProviderGatewayViewSchema }),
   },
 
   integration: {

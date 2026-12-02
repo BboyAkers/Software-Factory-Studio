@@ -57,6 +57,7 @@ export const keys = {
 
   // settings
   integrations: (p: string) => ['p', p, 'settings', 'integrations'] as const,
+  providerGateway: (p: string) => ['p', p, 'settings', 'provider-gateway'] as const,
   policies: (p: string) => ['p', p, 'settings', 'policies'] as const,
   token: (p: string) => ['p', p, 'settings', 'token'] as const,
   vault: (p: string) => ['p', p, 'settings', 'vault'] as const,

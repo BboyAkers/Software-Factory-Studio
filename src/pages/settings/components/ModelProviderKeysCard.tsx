@@ -1,6 +1,8 @@
 import { useEffect, useMemo, useState } from 'react';
 import { useForm } from 'react-hook-form';
-import { useIntegrations, useProjectId } from '../../../api/queries';
+import { useApiMutation } from '../../../api/mutations';
+import { write } from '../../../api/endpoints';
+import { useIntegrations, useProjectId, useProviderGatewayQuery } from '../../../api/queries';
 import { connectionStore, deriveConnection } from '../../../api/state';
 import { useCan } from '../../../app/session';
 import { useNow } from '../../../app/useNow';
@@ -15,7 +17,7 @@ import {
   StatusDot,
   cx,
 } from '../../../components/ui';
-import type { Integration } from '../../../contracts';
+import type { Integration, ProviderGatewayView } from '../../../contracts';
 import { relativeTime } from '../../../domain/format';
 import {
   PROVIDER_META,
@@ -26,6 +28,7 @@ import {
   useProviderGateway,
   type ModelProviderId,
 } from '../../../domain/providerModels';
+import { keys } from '../../../domain/queryKeys';
 import { useRotateProviderKeyMutation } from '../mutations/useRotateProviderKeyMutation';
 import { useToggleIntegrationMutation } from '../mutations/useToggleIntegrationMutation';
 
@@ -57,8 +60,9 @@ interface ImportProviderKeyFormValues {
 
 export function ModelProviderKeysCard() {
   const [showKey, setShowKey] = useState(false);
+  const [submitError, setSubmitError] = useState<string | null>(null);
   const projectId = useProjectId();
-  const gatewayState = useProviderGateway();
+  const localGatewayState = useProviderGateway();
 
   const {
     data: integrations,
@@ -67,9 +71,13 @@ export function ModelProviderKeysCard() {
     refetch: refetchIntegrations,
   } = useIntegrations();
 
+  const { data: serverGateway } = useProviderGatewayQuery();
+
   const activeFleetProvider = useMemo(
-    () => resolveActiveProvider(projectId, integrations, undefined, gatewayState),
-    [projectId, integrations, gatewayState],
+    () =>
+      serverGateway?.activeProvider ??
+      resolveActiveProvider(projectId, integrations, undefined, localGatewayState),
+    [serverGateway?.activeProvider, projectId, integrations, localGatewayState],
   );
 
   const {
@@ -100,6 +108,17 @@ export function ModelProviderKeysCard() {
 
   const rotateKeyMutation = useRotateProviderKeyMutation();
   const toggleMutation = useToggleIntegrationMutation();
+  const switchProviderMutation = useApiMutation<ModelProviderId, ProviderGatewayView>({
+    call: (provider) => write.providerGateway.update({ activeProvider: provider }),
+    invalidate: (p) => [
+      keys.providerGateway(p),
+      keys.agents(p),
+      keys.fleetStats(p),
+    ],
+    success: (_data, provider) =>
+      `Switched active fleet gateway to ${PROVIDER_META[provider].name}.`,
+    subject: (provider) => `${PROVIDER_META[provider].name} gateway`,
+  });
 
   const providerIntegrationsById = useMemo((): Record<ModelProviderId, Integration> => {
     const byId = new Map<string, Integration>();
@@ -127,11 +146,24 @@ export function ModelProviderKeysCard() {
   const isConnected =
     selectedIntegration.enabled && selectedIntegration.status === 'connected';
   const isActiveFleet = activeFleetProvider === selectedProvider;
-  const providerModels = PROVIDER_MODELS[selectedProvider];
+  const providerModels =
+    serverGateway?.modelsByProvider[selectedProvider] ?? PROVIDER_MODELS[selectedProvider];
 
   const handleSelectProvider = (providerId: ModelProviderId) => {
     setValue('providerId', providerId);
     clearErrors('apiKey');
+    setSubmitError(null);
+  };
+
+  const handleActivateConnectedProvider = async () => {
+    if (!canManage.allowed || isOffline || !isConnected || isActiveFleet) return;
+    setSubmitError(null);
+    try {
+      await switchProviderMutation.mutateAsync(selectedProvider);
+      activateProviderForProject(projectId, selectedProvider);
+    } catch {
+      // handled by mutation toast
+    }
   };
 
   const onSubmit = async (values: ImportProviderKeyFormValues) => {
@@ -139,6 +171,7 @@ export function ModelProviderKeysCard() {
 
     const trimmed = values.apiKey.trim();
     const meta = PROVIDER_META[values.providerId];
+    setSubmitError(null);
 
     try {
       await rotateKeyMutation.mutateAsync({
@@ -147,7 +180,7 @@ export function ModelProviderKeysCard() {
         providerName: meta.name,
       });
 
-      // Dynamically switch the fleet's active provider and load its models for all agents
+      // Dynamically switch the fleet's active provider and load its live models for all agents
       activateProviderForProject(projectId, values.providerId);
 
       resetField('apiKey');
@@ -156,8 +189,9 @@ export function ModelProviderKeysCard() {
       if (!selectedIntegration.enabled) {
         await toggleMutation.mutateAsync({ id: values.providerId, enabled: true });
       }
-    } catch {
-      // Error toasted by mutation
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : `Could not verify ${meta.name} API key.`;
+      setSubmitError(msg);
     }
   };
 
@@ -204,7 +238,7 @@ export function ModelProviderKeysCard() {
 
       {/* Description */}
       <p className="mt-2.5 text-[13px] leading-5 text-on-surface-variant">
-        The crew runs on {selectedMeta.modelLabel} via your {selectedMeta.name} API key. Saving a key activates {selectedMeta.name} models ({providerModels.map((m) => m.shortLabel).join(', ')}) across all agents on the Fleet page.
+        The crew runs on {selectedMeta.modelLabel} via your {selectedMeta.name} API key. Keys are verified live, encrypted server-side in SQLite, and immediately load {selectedMeta.name} models ({providerModels.map((m) => m.shortLabel).join(', ')}) for all agents on the Fleet page.
       </p>
 
       {/* Provider Selector Tabs */}
@@ -218,7 +252,7 @@ export function ModelProviderKeysCard() {
           const integration = providerIntegrationsById[id];
           const active = integration.enabled && integration.status === 'connected';
           const isSelected = selectedProvider === id;
-          const isFleetActive = activeFleetProvider === id;
+          const isFleetActive = activeFleetProvider === id && active;
 
           return (
             <button
@@ -247,26 +281,41 @@ export function ModelProviderKeysCard() {
       </div>
 
       {/* Selected Provider Status */}
-      <div className="mt-5 flex items-center gap-3">
-        <Icon name="key" size={20} className="shrink-0 text-on-surface-variant" />
-        <div>
-          <div className="flex items-center gap-2">
-            <h3 className="text-[15px] font-semibold text-white">{selectedMeta.name} API key</h3>
-            {isActiveFleet && (
-              <Badge tone="info" mono className="text-[10px] h-4.5 px-1.5">
-                fleet default
-              </Badge>
-            )}
+      <div className="mt-5 flex items-center justify-between gap-3">
+        <div className="flex items-center gap-3 min-w-0">
+          <Icon name="key" size={20} className="shrink-0 text-on-surface-variant" />
+          <div className="min-w-0">
+            <div className="flex items-center gap-2">
+              <h3 className="text-[15px] font-semibold text-white">{selectedMeta.name} API key</h3>
+              {isActiveFleet && isConnected && (
+                <Badge tone="info" mono className="text-[10px] h-4.5 px-1.5">
+                  fleet default
+                </Badge>
+              )}
+            </div>
+            <p className="mt-0.5 font-mono text-[12px] text-on-surface-variant">
+              {isConnected
+                ? `connected — live models loaded (${providerModels.map((m) => m.shortLabel).join(', ')})${selectedIntegration.lastVerifiedAt
+                  ? ` · verified ${relativeTime(selectedIntegration.lastVerifiedAt, now)}`
+                  : ''
+                }`
+                : `not connected — save a ${selectedMeta.name} key to enable live calls`}
+            </p>
           </div>
-          <p className="mt-0.5 font-mono text-[12px] text-on-surface-variant">
-            {isConnected
-              ? `connected — the crew can call ${selectedMeta.modelLabel} (${providerModels.map((m) => m.shortLabel).join(', ')})${selectedIntegration.lastVerifiedAt
-                ? ` · verified ${relativeTime(selectedIntegration.lastVerifiedAt, now)}`
-                : ''
-              }`
-              : `not connected — the crew cannot call ${selectedMeta.modelLabel}`}
-          </p>
         </div>
+
+        {isConnected && !isActiveFleet && (
+          <Button
+            variant="secondary"
+            size="sm"
+            loading={switchProviderMutation.isPending}
+            disabled={!canManage.allowed || isOffline || switchProviderMutation.isPending}
+            onClick={() => void handleActivateConnectedProvider()}
+            className="shrink-0"
+          >
+            Use for fleet
+          </Button>
+        )}
       </div>
 
       {/* Simple Input + Save Key Row */}
@@ -283,7 +332,7 @@ export function ModelProviderKeysCard() {
               autoComplete="off"
               spellCheck={false}
               aria-label={`${selectedMeta.name} API key`}
-              aria-invalid={Boolean(errors.apiKey)}
+              aria-invalid={Boolean(errors.apiKey || submitError)}
               placeholder={selectedMeta.placeholder}
               disabled={!canManage.allowed || isOffline || rotateKeyMutation.isPending}
               className="h-10 bg-black/30 pr-9 font-mono text-[13px]"
@@ -294,7 +343,7 @@ export function ModelProviderKeysCard() {
                   if (!trimmed) {
                     return `Enter a valid ${meta.name} API key.`;
                   }
-                  if (trimmed.length < 3) {
+                  if (trimmed.length < 8) {
                     return `Expected a key starting with ${meta.keyPrefix}`;
                   }
                   return true;
@@ -324,9 +373,9 @@ export function ModelProviderKeysCard() {
           </Button>
         </div>
 
-        {errors.apiKey?.message ? (
+        {(errors.apiKey?.message || submitError) ? (
           <p role="alert" className="mt-2 text-[12px] text-fluent-danger-text">
-            {errors.apiKey.message}
+            {errors.apiKey?.message ?? submitError}
           </p>
         ) : null}
       </form>

@@ -13,13 +13,15 @@ export function useRotateProviderKeyMutation() {
     call: ({ id, value }) => write.integration.putKey(id, value),
     invalidate: (projectId) => [
       keys.integrations(projectId),
+      keys.providerGateway(projectId),
       keys.agents(projectId),
       keys.models(projectId),
       keys.fleetStats(projectId),
       keys.auditAll(projectId),
     ],
     success: (_data, vars) =>
-      `Saved ${vars.providerName ?? vars.id} API key. Fleet agents now use ${vars.providerName ?? vars.id} models.`,
+      `Verified & saved ${vars.providerName ?? vars.id} API key. Live ${vars.providerName ?? vars.id} models are now active for your agent fleet.`,
     subject: ({ providerName, id }) => `${providerName ?? id} API key`,
+    errorToast: false,
   });
 }

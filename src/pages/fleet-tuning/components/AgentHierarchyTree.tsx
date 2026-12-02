@@ -16,6 +16,7 @@ interface AgentHierarchyTreeProps {
   onRunAgent: (agentId: string) => void;
   onEditPrompt: (agent: Agent) => void;
   runningAgentId: string | null;
+  liveConnected?: boolean;
   canRunAllowed: boolean;
   canTuneAllowed: boolean;
   isOffline: boolean;
@@ -31,6 +32,7 @@ export function AgentHierarchyTree({
   onRunAgent,
   onEditPrompt,
   runningAgentId,
+  liveConnected = false,
   canRunAllowed,
   canTuneAllowed,
   isOffline,
@@ -53,6 +55,7 @@ export function AgentHierarchyTree({
             onRunNow={() => onRunAgent(leadAgent.id)}
             onEditPrompt={() => onEditPrompt(leadAgent)}
             isRunning={runningAgentId === leadAgent.id}
+            liveConnected={liveConnected}
             canRunAllowed={canRunAllowed}
             canTuneAllowed={canTuneAllowed}
             isOffline={isOffline}
@@ -95,6 +98,7 @@ export function AgentHierarchyTree({
             onRunNow={() => onRunAgent(specialist.id)}
             onEditPrompt={() => onEditPrompt(specialist)}
             isRunning={runningAgentId === specialist.id}
+            liveConnected={liveConnected}
             canRunAllowed={canRunAllowed}
             canTuneAllowed={canTuneAllowed}
             isOffline={isOffline}

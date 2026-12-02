@@ -1,6 +1,7 @@
 import type { HttpHandler } from 'msw/http';
 import { z } from 'zod';
-import { ConnectRequestSchema, GateIdSchema, PutVaultKeyRequestSchema, UpdatePoliciesRequestSchema, UpdateSlackRequestSchema } from '../../contracts';
+import { ConnectRequestSchema, GateIdSchema, ModelProviderIdSchema, PutVaultKeyRequestSchema, UpdatePoliciesRequestSchema, UpdateSlackRequestSchema } from '../../contracts';
+import { PROVIDER_MODELS, PROVIDER_ORDER, type ModelProviderId } from '../../domain/providerModels';
 import { connectProject, disconnectProject, runPreflight } from '../backend/connect';
 import {
   deleteVaultKey,
@@ -36,6 +37,56 @@ const PreflightRequestSchema = z.object({ repo: z.string(), token: z.string(), d
 export function settingsHandlers(r: Router): HttpHandler[] {
   return [
     r.get('/integrations', ({ ps }) => ps.integrations),
+
+    r.get('/providers/gateway', ({ ps }) => {
+      const configuredProviders = ps.integrations
+        .filter((i) => PROVIDER_ORDER.includes(i.id as ModelProviderId) && i.enabled && i.status === 'connected')
+        .map((i) => i.id as ModelProviderId);
+      const leadPrimary = ps.agents[0]?.versions.find((v) => v.status === 'active')?.config.model.primary ?? 'anthropic/claude-opus';
+      const activeProvider: ModelProviderId = leadPrimary.startsWith('openai/')
+        ? 'openai'
+        : leadPrimary.startsWith('google/')
+          ? 'google'
+          : 'anthropic';
+      return {
+        activeProvider,
+        configuredProviders,
+        modelsByProvider: {
+          anthropic: [...PROVIDER_MODELS.anthropic],
+          openai: [...PROVIDER_MODELS.openai],
+          google: [...PROVIDER_MODELS.google],
+        },
+        agentModels: {},
+        liveConnected: false,
+      };
+    }),
+
+    r.put(
+      '/providers/gateway',
+      {
+        capability: 'agent.tune',
+        body: z.object({
+          activeProvider: ModelProviderIdSchema.optional(),
+          agentModels: z.record(z.string(), z.string()).optional(),
+        }),
+      },
+      ({ ps, body }) => {
+        const configuredProviders = ps.integrations
+          .filter((i) => PROVIDER_ORDER.includes(i.id as ModelProviderId) && i.enabled && i.status === 'connected')
+          .map((i) => i.id as ModelProviderId);
+        return {
+          activeProvider: body.activeProvider ?? 'anthropic',
+          configuredProviders,
+          modelsByProvider: {
+            anthropic: [...PROVIDER_MODELS.anthropic],
+            openai: [...PROVIDER_MODELS.openai],
+            google: [...PROVIDER_MODELS.google],
+          },
+          agentModels: body.agentModels ?? {},
+          liveConnected: false,
+        };
+      },
+    ),
 
     r.patch('/integrations/:id', { capability: 'integration.manage', body: ToggleSchema }, ({ ps, actor, params, body }) =>
       setIntegrationEnabled(ps, params.id ?? '', body.enabled, actor),

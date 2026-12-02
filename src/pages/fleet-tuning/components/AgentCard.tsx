@@ -30,6 +30,7 @@ interface AgentCardProps {
   onRunNow: () => void;
   onEditPrompt: () => void;
   isRunning?: boolean;
+  liveConnected?: boolean;
   canRunAllowed?: boolean;
   canTuneAllowed?: boolean;
   isOffline?: boolean;
@@ -45,6 +46,7 @@ export function AgentCard({
   onRunNow,
   onEditPrompt,
   isRunning = false,
+  liveConnected = false,
   canRunAllowed = true,
   canTuneAllowed = true,
   isOffline = false,
@@ -60,8 +62,9 @@ export function AgentCard({
     agent.config.role ??
     'Autonomous specialist operating within the Software Factory.';
 
-  const runDisabledReason = !agent.canRunNow
-    ? 'Runs automatically within pipeline workpacks'
+  const canInvoke = liveConnected || agent.canRunNow;
+  const runDisabledReason = !canInvoke
+    ? 'Save a provider API key in Settings to run this specialist live'
     : !canRunAllowed
       ? 'Requires Maintainer role'
       : isOffline
@@ -180,12 +183,12 @@ export function AgentCard({
           size="sm"
           icon={isRunning ? undefined : 'play_arrow'}
           loading={isRunning}
-          disabled={!canRunAllowed || !agent.canRunNow || isRunning || isOffline}
+          disabled={!canRunAllowed || !canInvoke || isRunning || isOffline}
           disabledReason={runDisabledReason}
           onClick={onRunNow}
           className="w-full"
         >
-          Run now
+          {liveConnected ? 'Run live' : 'Run now'}
         </Button>
 
         <Button
