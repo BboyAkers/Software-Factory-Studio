@@ -12,6 +12,18 @@ coverage/
 *.log
 npm-debug.log*
 
+# Local database
+data/
+*.db
+*.db-shm
+*.db-wal
+
+# Tooling / test artifacts
+.vite/
+playwright-report/
+test-results/
+*.local
+
 # Environment
 .env
 .env.*

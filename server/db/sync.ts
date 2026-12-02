@@ -63,7 +63,8 @@ export function saveProject(db: DatabaseSync, ps: ProjectState): void {
       periodStartMs = excluded.periodStartMs;
   `).run(p.id, ps.budget.capUsdMicros ?? 0, ps.budget.softLimitPercent ?? 80, ps.budget.slackChannel ?? '', ps.budget.periodStartMs ?? 0);
 
-  // Save Integrations
+  // Save Integrations (remove any obsolete provider rows first)
+  db.prepare('DELETE FROM integrations WHERE projectId = ?').run(p.id);
   const saveIntegration = db.prepare(`
     INSERT INTO integrations (projectId, id, enabled, data)
     VALUES (?, ?, ?, ?)
