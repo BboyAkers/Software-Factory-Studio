@@ -1,17 +1,34 @@
 import type {
   ConnectivityResult,
+  CreateCustomProviderRequest,
+  CustomProviderConfig,
+  CustomProviderMutationResponse,
   FieldError,
   GateId,
   Integration,
   Policies,
   ProjectToken,
+  ProviderGatewayView,
   RotateTokenResponse,
   SlackSettings,
+  UpdateCustomProviderRequest,
   UpdatePoliciesRequest,
   UpdateSlackRequest,
   VaultKey,
 } from '../../contracts';
 import { sha256Hex } from '../../domain/auditChain';
+import {
+  API_FORMAT_META,
+  KNOWN_AGENT_IDS,
+  PROVIDER_MODELS,
+  buildCustomProviderModels,
+  catalogModelForApiFormat,
+  defaultModelForAgent,
+  isBuiltInProvider,
+  normalizeCustomBaseUrl,
+  slugifyProviderId,
+  type ProviderModelOption,
+} from '../../domain/providerModels';
 import { conflict, invalid, notFound } from '../http';
 import { hash32 } from './codegen';
 import { emit, nowIso, nowMs, recordAudit, rngOf } from './runtime';
@@ -23,8 +40,6 @@ type Change = { from: unknown; to: unknown };
 // ---------------------------------------------------------------------------
 // Integrations (spec §10.2, §13)
 // ---------------------------------------------------------------------------
-
-const PROVIDER_IDS: readonly string[] = ['anthropic', 'openai', 'google'];
 
 export function integrationById(ps: ProjectState, id: string): Integration {
   const integration = ps.integrations.find((i) => i.id === id);
@@ -98,7 +113,14 @@ export function testIntegration(ps: ProjectState, id: string, actor: Actor): Con
   return result;
 }
 
+function maskSecretHint(rawKey: string): string {
+  const trimmed = rawKey.trim();
+  if (trimmed.length <= 8) return '••••';
+  return `${trimmed.slice(0, 4)}••••${trimmed.slice(-4)}`;
+}
+
 function syncFleetProviderModels(ps: ProjectState, providerId: string): void {
+  const custom = ps.customProviders.find((c) => c.id === providerId);
   for (const agent of ps.agents) {
     const active = agent.versions.find((v) => v.status === 'active') ?? agent.versions[agent.versions.length - 1];
     if (!active) continue;
@@ -120,6 +142,10 @@ function syncFleetProviderModels(ps: ProjectState, providerId: string): void {
         primary === 'anthropic/claude-sonnet'
           ? ['anthropic/claude-haiku', 'openai/gpt-4o']
           : ['anthropic/claude-sonnet', 'openai/gpt-4o'];
+    } else if (custom) {
+      const primary = catalogModelForApiFormat(custom.apiFormat);
+      active.config.model.primary = primary;
+      active.config.model.fallbacks = active.config.model.fallbacks.filter((f) => f !== primary);
     }
   }
 }
@@ -127,13 +153,247 @@ function syncFleetProviderModels(ps: ProjectState, providerId: string): void {
 /** Provider keys are write-only: the mock keeps no copy at all, only the time it was last verified. */
 export function rotateProviderKey(ps: ProjectState, id: string, actor: Actor): void {
   const integration = integrationById(ps, id);
-  if (!PROVIDER_IDS.includes(id)) {
+  if (!isBuiltInProvider(id) && integration.category !== 'Model provider') {
     throw invalid([{ path: 'id', message: `${integration.name} does not take a model-provider key.`, code: 'not_a_provider' }]);
   }
   integration.lastVerifiedAt = nowIso(ps.store);
+  ps.providerGateway.activeProvider = id;
   syncFleetProviderModels(ps, id);
   recordAudit(ps, actor, 'integration.key_rotated', { integrationId: id });
   announce(ps, integration);
+}
+
+export function providerGatewayView(ps: ProjectState): ProviderGatewayView {
+  const configuredProviders = ps.integrations
+    .filter((i) => (isBuiltInProvider(i.id) || i.category === 'Model provider') && i.enabled && i.status === 'connected')
+    .map((i) => i.id);
+
+  const modelsByProvider: Record<string, ProviderModelOption[]> = {
+    anthropic: [...PROVIDER_MODELS.anthropic],
+    openai: [...PROVIDER_MODELS.openai],
+    google: [...PROVIDER_MODELS.google],
+  };
+
+  for (const custom of ps.customProviders) {
+    const stored = ps.providerGateway.modelsByProvider[custom.id];
+    modelsByProvider[custom.id] =
+      stored && stored.length > 0
+        ? [...stored]
+        : buildCustomProviderModels(custom.id, custom.apiFormat, ['default-model']);
+  }
+
+  const validProviders = new Set<string>(['anthropic', 'openai', 'google', ...ps.customProviders.map((c) => c.id)]);
+  let activeProvider = ps.providerGateway.activeProvider;
+  if (!activeProvider || !validProviders.has(activeProvider)) {
+    const leadPrimary = ps.agents[0]?.versions.find((v) => v.status === 'active')?.config.model.primary ?? 'anthropic/claude-opus';
+    activeProvider = leadPrimary.startsWith('openai/')
+      ? 'openai'
+      : leadPrimary.startsWith('google/')
+        ? 'google'
+        : 'anthropic';
+  }
+
+  return {
+    activeProvider,
+    configuredProviders,
+    customProviders: ps.customProviders.map((c) => ({ ...c })),
+    modelsByProvider,
+    agentModels: { ...ps.providerGateway.agentModels },
+    liveConnected: false,
+  };
+}
+
+export function updateProviderGateway(
+  ps: ProjectState,
+  patch: { activeProvider?: string; agentModels?: Record<string, string> },
+): ProviderGatewayView {
+  if (patch.activeProvider) {
+    const valid = isBuiltInProvider(patch.activeProvider) || ps.customProviders.some((c) => c.id === patch.activeProvider);
+    if (!valid) {
+      throw invalid([{ path: 'activeProvider', message: `Unknown model provider "${patch.activeProvider}".`, code: 'not_found' }]);
+    }
+    ps.providerGateway.activeProvider = patch.activeProvider;
+    syncFleetProviderModels(ps, patch.activeProvider);
+  }
+  if (patch.agentModels) {
+    ps.providerGateway.agentModels = { ...ps.providerGateway.agentModels, ...patch.agentModels };
+  }
+  return providerGatewayView(ps);
+}
+
+export function createCustomProvider(
+  ps: ProjectState,
+  input: CreateCustomProviderRequest,
+  actor: Actor,
+): CustomProviderMutationResponse {
+  const existingIds = [...ps.integrations.map((i) => i.id), ...ps.customProviders.map((c) => c.id)];
+  const id = slugifyProviderId(input.name, existingIds);
+  const baseUrl = normalizeCustomBaseUrl(input.baseUrl);
+  const rawKey = input.apiKey?.trim() ?? '';
+  const rawModels =
+    input.models && input.models.length > 0
+      ? input.models
+      : [`${id}-pro`, `${id}-balanced`, `${id}-fast`];
+  const models = buildCustomProviderModels(id, input.apiFormat, rawModels);
+  const now = nowIso(ps.store);
+
+  const provider: CustomProviderConfig = {
+    id,
+    name: input.name.trim(),
+    apiFormat: input.apiFormat,
+    baseUrl,
+    modelLabel:
+      models.length > 0
+        ? models
+            .slice(0, 2)
+            .map((m) => m.shortLabel)
+            .join(' & ')
+        : API_FORMAT_META[input.apiFormat].shortLabel,
+    requiresApiKey: rawKey.length > 0,
+    keyHint: rawKey.length > 0 ? maskSecretHint(rawKey) : null,
+    createdAt: now,
+  };
+
+  ps.customProviders.push(provider);
+  ps.providerGateway.modelsByProvider[id] = models;
+  ps.providerGateway.activeProvider = id;
+
+  const agentModels: Record<string, string> = {};
+  for (const agentId of KNOWN_AGENT_IDS) {
+    agentModels[agentId] = defaultModelForAgent(agentId, id, models).id;
+  }
+  ps.providerGateway.agentModels = agentModels;
+  syncFleetProviderModels(ps, id);
+
+  const integration: Integration = {
+    id,
+    name: provider.name,
+    category: 'Model provider',
+    status: 'connected',
+    enabled: true,
+    details: `${provider.baseUrl} · ${models.map((m) => m.shortLabel).join(', ')}`,
+    lastVerifiedAt: now,
+    webhookUrl: null,
+  };
+  ps.integrations.push(integration);
+
+  recordAudit(ps, actor, 'integration.custom_provider_added', {
+    integrationId: id,
+    name: provider.name,
+    apiFormat: provider.apiFormat,
+    baseUrl: provider.baseUrl,
+    modelsCount: models.length,
+  });
+  announce(ps, integration);
+
+  return { provider: { ...provider }, gateway: providerGatewayView(ps) };
+}
+
+export function updateCustomProvider(
+  ps: ProjectState,
+  id: string,
+  input: UpdateCustomProviderRequest,
+  actor: Actor,
+): CustomProviderMutationResponse {
+  const existing = ps.customProviders.find((c) => c.id === id);
+  if (!existing) throw notFound('Custom provider', id);
+
+  const nextName = input.name?.trim() || existing.name;
+  const nextFormat = input.apiFormat ?? existing.apiFormat;
+  const nextBaseUrl = input.baseUrl ? normalizeCustomBaseUrl(input.baseUrl) : existing.baseUrl;
+  const incomingKey = input.apiKey?.trim();
+  const currentModels = (ps.providerGateway.modelsByProvider[id] ?? []).map((m) => m.pinnedModel);
+  const nextRawModels =
+    input.models !== undefined
+      ? input.models.length > 0
+        ? input.models
+        : [`${id}-pro`, `${id}-balanced`, `${id}-fast`]
+      : currentModels;
+  const models = buildCustomProviderModels(id, nextFormat, nextRawModels);
+
+  existing.name = nextName;
+  existing.apiFormat = nextFormat;
+  existing.baseUrl = nextBaseUrl;
+  existing.modelLabel =
+    models.length > 0
+      ? models
+          .slice(0, 2)
+          .map((m) => m.shortLabel)
+          .join(' & ')
+      : API_FORMAT_META[nextFormat].shortLabel;
+  if (incomingKey && incomingKey.length > 0) {
+    existing.requiresApiKey = true;
+    existing.keyHint = maskSecretHint(incomingKey);
+  }
+
+  ps.providerGateway.modelsByProvider[id] = models;
+  if (ps.providerGateway.activeProvider === id) {
+    for (const agentId of KNOWN_AGENT_IDS) {
+      const bound = ps.providerGateway.agentModels[agentId];
+      if (!bound || !models.some((m) => m.id === bound)) {
+        ps.providerGateway.agentModels[agentId] = defaultModelForAgent(agentId, id, models).id;
+      }
+    }
+    syncFleetProviderModels(ps, id);
+  }
+
+  const integration = ps.integrations.find((i) => i.id === id);
+  if (integration) {
+    integration.name = existing.name;
+    integration.lastVerifiedAt = nowIso(ps.store);
+    integration.details = `${existing.baseUrl} · ${models.map((m) => m.shortLabel).join(', ')}`;
+    announce(ps, integration);
+  }
+
+  recordAudit(ps, actor, 'integration.custom_provider_updated', {
+    integrationId: id,
+    name: existing.name,
+    apiFormat: existing.apiFormat,
+    baseUrl: existing.baseUrl,
+    modelsCount: models.length,
+  });
+
+  return { provider: { ...existing }, gateway: providerGatewayView(ps) };
+}
+
+export function deleteCustomProvider(
+  ps: ProjectState,
+  id: string,
+  actor: Actor,
+): ProviderGatewayView {
+  if (isBuiltInProvider(id)) {
+    throw invalid([{ path: 'id', message: `Built-in provider "${id}" cannot be deleted.`, code: 'cannot_delete_builtin' }]);
+  }
+  const idx = ps.customProviders.findIndex((c) => c.id === id);
+  if (idx === -1) throw notFound('Custom provider', id);
+
+  const [removed] = ps.customProviders.splice(idx, 1);
+  ps.integrations = ps.integrations.filter((i) => i.id !== id);
+  delete ps.providerGateway.modelsByProvider[id];
+
+  if (ps.providerGateway.activeProvider === id) {
+    const nextConfigured = ps.integrations.find(
+      (i) => (isBuiltInProvider(i.id) || i.category === 'Model provider') && i.enabled && i.status === 'connected',
+    );
+    const fallback = nextConfigured?.id ?? 'anthropic';
+    ps.providerGateway.activeProvider = fallback;
+    const lineup =
+      ps.providerGateway.modelsByProvider[fallback] ??
+      (isBuiltInProvider(fallback) ? PROVIDER_MODELS[fallback] : PROVIDER_MODELS.anthropic);
+    const agentModels: Record<string, string> = {};
+    for (const agentId of KNOWN_AGENT_IDS) {
+      agentModels[agentId] = defaultModelForAgent(agentId, fallback, lineup).id;
+    }
+    ps.providerGateway.agentModels = agentModels;
+    syncFleetProviderModels(ps, fallback);
+  }
+
+  recordAudit(ps, actor, 'integration.custom_provider_removed', {
+    integrationId: id,
+    name: removed!.name,
+  });
+
+  return providerGatewayView(ps);
 }
 
 // ---------------------------------------------------------------------------

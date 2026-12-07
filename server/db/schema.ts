@@ -276,6 +276,20 @@ export function createSchema(db: DatabaseSync): void {
       PRIMARY KEY (projectId, providerId)
     );
 
+    -- Custom Model Providers (OpenAI/Anthropic/Gemini-compatible gateways)
+    CREATE TABLE IF NOT EXISTS custom_providers (
+      projectId TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+      id TEXT NOT NULL,
+      name TEXT NOT NULL,
+      apiFormat TEXT NOT NULL,
+      baseUrl TEXT NOT NULL,
+      modelLabel TEXT NOT NULL,
+      requiresApiKey INTEGER NOT NULL DEFAULT 1,
+      createdAt TEXT NOT NULL,
+      updatedAt TEXT NOT NULL,
+      PRIMARY KEY (projectId, id)
+    );
+
     -- Active Provider Gateway, Live Fetched Models, and Per-Agent Model Bindings
     CREATE TABLE IF NOT EXISTS provider_gateway (
       projectId TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,

@@ -13,13 +13,14 @@ import { connectionStore, deriveConnection } from '../../api/state';
 import type { Agent, AgentConfig, AgentCycleResult, ProviderGatewayView } from '../../contracts';
 import { keys } from '../../domain/queryKeys';
 import {
-  PROVIDER_META,
   commitSavedModelsForProject,
   defaultModelForAgent,
   getModelsForProvider,
+  getProviderMeta,
   resolveActiveProvider,
   selectAgentModelForProject,
   useProviderGateway,
+  type ModelProviderId,
 } from '../../domain/providerModels';
 import { AgentHierarchyTree } from './components/AgentHierarchyTree';
 import { AgentTuningDrawer } from './components/AgentTuningDrawer';
@@ -80,7 +81,7 @@ export default function FleetTuningPage() {
   const runMutation = useRunAgentMutation();
   const saveMutation = useSaveAgentConfigMutation();
   const updateGatewayMutation = useApiMutation<
-    { activeProvider?: 'anthropic' | 'openai' | 'google'; agentModels?: Record<string, string> },
+    { activeProvider?: ModelProviderId; agentModels?: Record<string, string> },
     ProviderGatewayView
   >({
     call: (body) => write.providerGateway.update(body),
@@ -97,19 +98,31 @@ export default function FleetTuningPage() {
   const activeProvider = useMemo(
     () =>
       serverGateway?.activeProvider ??
-      resolveActiveProvider(projectId, integrations, agents, localGatewayState),
-    [serverGateway?.activeProvider, projectId, integrations, agents, localGatewayState],
+      resolveActiveProvider(
+        projectId,
+        integrations,
+        agents,
+        localGatewayState,
+        serverGateway?.customProviders,
+      ),
+    [
+      serverGateway?.activeProvider,
+      serverGateway?.customProviders,
+      projectId,
+      integrations,
+      agents,
+      localGatewayState,
+    ],
   );
 
   const liveConnected = serverGateway?.liveConnected ?? false;
 
-  const availableModels = useMemo(() => {
-    const fromServer = serverGateway?.modelsByProvider[activeProvider];
-    if (fromServer && fromServer.length > 0) return fromServer;
-    return getModelsForProvider(activeProvider);
-  }, [serverGateway?.modelsByProvider, activeProvider]);
+  const availableModels = useMemo(
+    () => getModelsForProvider(activeProvider, serverGateway?.modelsByProvider),
+    [serverGateway?.modelsByProvider, activeProvider],
+  );
 
-  const providerMeta = PROVIDER_META[activeProvider];
+  const providerMeta = getProviderMeta(activeProvider, serverGateway?.customProviders);
 
   // Saved baseline model option ID per agent (server gateway first, then local fallback)
   const savedPreferences = useMemo(() => {
@@ -125,7 +138,7 @@ export default function FleetTuningPage() {
       } else if (localChoice && availableModels.some((m) => m.id === localChoice)) {
         map[a.id] = localChoice;
       } else {
-        const tier = defaultModelForAgent(a.id, activeProvider).tier;
+        const tier = defaultModelForAgent(a.id, activeProvider, availableModels).tier;
         const match = availableModels.find((m) => m.tier === tier) ?? availableModels[0]!;
         map[a.id] = match.id;
       }
@@ -410,6 +423,7 @@ export default function FleetTuningPage() {
           leadAgent={leadAgent}
           specialists={specialists}
           activeProvider={activeProvider}
+          providerName={providerMeta.name}
           availableModels={availableModels}
           modelPreferences={modelPreferences}
           onSelectModel={handleSelectModel}
@@ -428,6 +442,7 @@ export default function FleetTuningPage() {
         agent={tuningAgent}
         open={Boolean(tuningAgent)}
         activeProvider={activeProvider}
+        providerName={providerMeta.name}
         availableModels={availableModels}
         selectedModelOptionId={tuningAgent ? modelPreferences[tuningAgent.id] : undefined}
         onClose={() => setTuningAgent(null)}

@@ -160,21 +160,72 @@ export const FleetStatsSchema = z.object({
 });
 export type FleetStats = z.infer<typeof FleetStatsSchema>;
 
+export const BUILT_IN_MODEL_PROVIDERS = ['anthropic', 'openai', 'google'] as const;
+export const BuiltInModelProviderIdSchema = z.enum(BUILT_IN_MODEL_PROVIDERS);
+export type BuiltInModelProviderId = z.infer<typeof BuiltInModelProviderIdSchema>;
+
+export const ModelProviderIdSchema = z
+  .string()
+  .regex(/^[a-z0-9][a-z0-9-]{1,48}$/, 'Provider id must use lowercase letters, numbers, or hyphens.');
+
+export const CustomProviderApiFormatSchema = z.enum([
+  'openai-compatible',
+  'anthropic-compatible',
+  'google-compatible',
+]);
+export type CustomProviderApiFormat = z.infer<typeof CustomProviderApiFormatSchema>;
+
+export const CustomProviderConfigSchema = z.object({
+  id: ModelProviderIdSchema,
+  name: z.string().min(1).max(64),
+  apiFormat: CustomProviderApiFormatSchema,
+  baseUrl: z.string().url(),
+  modelLabel: z.string().min(1).max(64),
+  requiresApiKey: z.boolean(),
+  keyHint: z.string().nullable().optional(),
+  createdAt: IsoSchema,
+});
+export type CustomProviderConfig = z.infer<typeof CustomProviderConfigSchema>;
+
+const HttpUrlSchema = z
+  .string()
+  .trim()
+  .url('Enter a valid http:// or https:// base URL.')
+  .refine((u) => u.startsWith('http://') || u.startsWith('https://'), {
+    message: 'Base URL must start with http:// or https://.',
+  });
+
+export const CreateCustomProviderRequestSchema = z.object({
+  name: z.string().trim().min(2, 'Enter a provider name (at least 2 characters).').max(64),
+  apiFormat: CustomProviderApiFormatSchema.default('openai-compatible'),
+  baseUrl: HttpUrlSchema,
+  apiKey: z.string().trim().optional(),
+  models: z.array(z.string().trim().min(1)).max(12).optional(),
+});
+export type CreateCustomProviderRequest = z.infer<typeof CreateCustomProviderRequestSchema>;
+
+export const UpdateCustomProviderRequestSchema = z.object({
+  name: z.string().trim().min(2, 'Enter a provider name (at least 2 characters).').max(64).optional(),
+  apiFormat: CustomProviderApiFormatSchema.optional(),
+  baseUrl: HttpUrlSchema.optional(),
+  apiKey: z.string().trim().optional(),
+  models: z.array(z.string().trim().min(1)).max(12).optional(),
+});
+export type UpdateCustomProviderRequest = z.infer<typeof UpdateCustomProviderRequestSchema>;
+
 /** `POST /agents/:id/run`: how many labeled issues the cycle evaluated and how many new issues it filed, plus live LLM output when connected. */
 export const AgentCycleResultSchema = z.object({
   agentId: z.string(),
   processed: z.number().int(),
   filed: z.number().int(),
   live: z.boolean().optional(),
-  provider: z.enum(['anthropic', 'openai', 'google']).optional(),
+  provider: ModelProviderIdSchema.optional(),
   model: z.string().optional(),
   output: z.string().optional(),
   tokensUsed: z.number().int().optional(),
   latencyMs: z.number().int().optional(),
 });
 export type AgentCycleResult = z.infer<typeof AgentCycleResultSchema>;
-
-export const ModelProviderIdSchema = z.enum(['anthropic', 'openai', 'google']);
 
 export const ProviderModelOptionSchema = z.object({
   id: z.string(),
@@ -189,12 +240,15 @@ export const ProviderModelOptionSchema = z.object({
 export const ProviderGatewayViewSchema = z.object({
   activeProvider: ModelProviderIdSchema,
   configuredProviders: z.array(ModelProviderIdSchema),
-  modelsByProvider: z.object({
-    anthropic: z.array(ProviderModelOptionSchema),
-    openai: z.array(ProviderModelOptionSchema),
-    google: z.array(ProviderModelOptionSchema),
-  }),
+  customProviders: z.array(CustomProviderConfigSchema).default([]),
+  modelsByProvider: z.record(z.string(), z.array(ProviderModelOptionSchema)),
   agentModels: z.record(z.string(), z.string()),
   liveConnected: z.boolean(),
 });
 export type ProviderGatewayView = z.infer<typeof ProviderGatewayViewSchema>;
+
+export const CustomProviderMutationResponseSchema = z.object({
+  provider: CustomProviderConfigSchema,
+  gateway: ProviderGatewayViewSchema,
+});
+export type CustomProviderMutationResponse = z.infer<typeof CustomProviderMutationResponseSchema>;

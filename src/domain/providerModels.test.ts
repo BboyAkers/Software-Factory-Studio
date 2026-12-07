@@ -3,13 +3,18 @@ import {
   KNOWN_AGENT_IDS,
   PROVIDER_MODELS,
   activateProviderForProject,
+  buildCustomProviderModels,
   commitSavedModelsForProject,
   defaultModelForAgent,
   getModelsForProvider,
-   providerGatewayStore,
+  getProviderMeta,
+  normalizeCustomBaseUrl,
+  parseModelInputList,
+  providerGatewayStore,
   resetProviderGatewayStore,
   resolveActiveProvider,
   selectAgentModelForProject,
+  slugifyProviderId,
 } from './providerModels';
 
 describe('providerModels — dynamic fleet model loading by provider', () => {
@@ -123,6 +128,65 @@ describe('providerModels — dynamic fleet model loading by provider', () => {
 
     expect(resolveActiveProvider('proj-2', integrations)).toBe('openai');
     expect(defaultModelForAgent('architect-prime', 'openai').pinnedModel).toBe('o3-2025-04-16');
+  });
+
+  it('normalizes URLs, parses model lists, and generates unique safe slugs for custom providers', () => {
+    expect(normalizeCustomBaseUrl('https://openrouter.ai/api/v1/chat/completions/')).toBe(
+      'https://openrouter.ai/api/v1',
+    );
+    expect(normalizeCustomBaseUrl('http://localhost:11434/v1/')).toBe('http://localhost:11434/v1');
+    expect(parseModelInputList('a/model-1, b/model-2\na/model-1\n c/model-3 ')).toEqual([
+      'a/model-1',
+      'b/model-2',
+      'c/model-3',
+    ]);
+    expect(slugifyProviderId('OpenRouter', ['anthropic', 'openai'])).toBe('openrouter');
+    expect(slugifyProviderId('OpenAI', ['anthropic', 'openai'])).toBe('custom-openai');
+    expect(slugifyProviderId('OpenRouter', ['openrouter'])).toBe('openrouter-2');
+  });
+
+  it('builds custom provider models and resolves custom active providers dynamically', () => {
+    const models = buildCustomProviderModels('openrouter', 'openai-compatible', [
+      'anthropic/claude-sonnet-4',
+      'openai/gpt-4.1',
+      'deepseek/deepseek-r1',
+    ]);
+    expect(models.map((m) => m.tier)).toEqual(['flagship', 'balanced', 'fast']);
+    expect(models.map((m) => m.catalogModelId)).toEqual([
+      'openai/gpt-4o',
+      'openai/gpt-4o',
+      'openai/gpt-4o',
+    ]);
+
+    const customProviders = [
+      {
+        id: 'openrouter',
+        name: 'OpenRouter',
+        apiFormat: 'openai-compatible' as const,
+        baseUrl: 'https://openrouter.ai/api/v1',
+        modelLabel: 'claude-sonnet-4 & gpt-4.1',
+        requiresApiKey: true,
+        keyHint: 'sk-o••••1234',
+        createdAt: '2026-11-06T12:00:00.000Z',
+      },
+    ];
+
+    activateProviderForProject('proj-custom', 'openrouter', KNOWN_AGENT_IDS, models);
+    const state = providerGatewayStore.get();
+    expect(resolveActiveProvider('proj-custom', undefined, undefined, state, customProviders)).toBe(
+      'openrouter',
+    );
+    expect(getProviderMeta('openrouter', customProviders)).toMatchObject({
+      name: 'OpenRouter',
+      isCustom: true,
+      baseUrl: 'https://openrouter.ai/api/v1',
+    });
+    expect(state.selectedModelByProject['proj-custom']?.['architect-prime']).toBe(
+      'openrouter/anthropic/claude-sonnet-4',
+    );
+    expect(state.selectedModelByProject['proj-custom']?.['docuforge']).toBe(
+      'openrouter/deepseek/deepseek-r1',
+    );
   });
 });
 

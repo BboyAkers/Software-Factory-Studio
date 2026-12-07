@@ -1,6 +1,9 @@
-import type { ModelId } from '../../src/contracts';
+import type { CustomProviderApiFormat, ModelId } from '../../src/contracts';
 import {
   PROVIDER_MODELS,
+  buildCustomProviderModels,
+  normalizeCustomBaseUrl,
+  type BuiltInModelProviderId,
   type ModelProviderId,
   type ProviderModelOption,
 } from '../../src/domain/providerModels';
@@ -13,9 +16,20 @@ export interface ProviderVerifyResult {
   rawCount: number;
 }
 
+export interface CustomProviderVerifyRequest {
+  id: ModelProviderId;
+  name: string;
+  apiFormat: CustomProviderApiFormat;
+  baseUrl: string;
+  apiKey?: string | null;
+  manualModels?: readonly string[];
+}
+
 export interface LiveInvokeRequest {
   provider: ModelProviderId;
-  apiKey: string;
+  apiKey?: string | null;
+  apiFormat?: CustomProviderApiFormat;
+  baseUrl?: string;
   /** Exact provider model ID (e.g. `gpt-4o`, `gemini-2.5-flash`, `claude-sonnet-4-20250514`) */
   model: string;
   systemPrompt: string;
@@ -260,11 +274,11 @@ function selectGoogleModels(
 }
 
 /**
- * Verifies an API key directly against the provider's live `/models` endpoint
+ * Verifies an API key directly against a built-in provider's live `/models` endpoint
  * and returns the curated live models available to that account.
  */
 export async function verifyAndFetchProviderModels(
-  providerId: ModelProviderId,
+  providerId: BuiltInModelProviderId,
   apiKey: string,
 ): Promise<ProviderVerifyResult> {
   const start = Date.now();
@@ -379,6 +393,141 @@ export async function verifyAndFetchProviderModels(
 }
 
 /**
+ * Verifies connectivity (and optional API key) for a custom OpenAI/Anthropic/Gemini-compatible
+ * provider endpoint and returns either user-configured or auto-discovered models.
+ */
+export async function verifyAndFetchCustomProviderModels(
+  req: CustomProviderVerifyRequest,
+): Promise<ProviderVerifyResult> {
+  const start = Date.now();
+  const baseUrl = normalizeCustomBaseUrl(req.baseUrl);
+  const trimmedKey = req.apiKey?.trim() ?? '';
+  const manualModels = (req.manualModels ?? []).map((m) => m.trim()).filter(Boolean);
+
+  const headers: Record<string, string> = {};
+  let modelsUrl = `${baseUrl}/models`;
+  if (req.apiFormat === 'anthropic-compatible') {
+    headers['anthropic-version'] = '2023-06-01';
+    if (trimmedKey) headers['x-api-key'] = trimmedKey;
+    modelsUrl = `${baseUrl}/models?limit=100`;
+  } else if (req.apiFormat === 'google-compatible') {
+    if (trimmedKey) headers['x-goog-api-key'] = trimmedKey;
+    modelsUrl = `${baseUrl}/models?pageSize=100`;
+  } else {
+    if (trimmedKey) headers.Authorization = `Bearer ${trimmedKey}`;
+  }
+
+  try {
+    const res = await fetch(modelsUrl, {
+      method: 'GET',
+      headers,
+      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+    });
+    const latencyMs = Date.now() - start;
+
+    if (res.status === 401 || res.status === 403) {
+      const err = await readErrorMessage(res);
+      return {
+        ok: false,
+        latencyMs,
+        message: `${req.name} rejected credentials (${res.status}): ${err}`,
+        models: [],
+        rawCount: 0,
+      };
+    }
+
+    if (!res.ok) {
+      // Many custom gateways/proxies disable GET /models while serving /chat/completions or /messages.
+      if (manualModels.length > 0 && (res.status === 404 || res.status === 405 || res.status === 501)) {
+        const models = buildCustomProviderModels(req.id, req.apiFormat, manualModels);
+        return {
+          ok: true,
+          latencyMs,
+          message: `Connected to ${req.name} (${latencyMs} ms) — loaded ${models.length} configured model${models.length === 1 ? '' : 's'}.`,
+          models,
+          rawCount: models.length,
+        };
+      }
+      const err = await readErrorMessage(res);
+      return {
+        ok: false,
+        latencyMs,
+        message: `${req.name} returned HTTP ${res.status}: ${err}`,
+        models: [],
+        rawCount: 0,
+      };
+    }
+
+    const payload = (await res.json()) as
+      | {
+          data?: { id?: string }[];
+          models?: { id?: string; name?: string; supportedGenerationMethods?: string[] }[];
+        }
+      | { id?: string }[];
+
+    const discoveredRaw: string[] = [];
+    if (Array.isArray(payload)) {
+      for (const item of payload) {
+        if (typeof item?.id === 'string' && item.id.trim()) discoveredRaw.push(item.id.trim());
+      }
+    } else if (Array.isArray(payload?.data)) {
+      for (const item of payload.data) {
+        if (typeof item?.id === 'string' && item.id.trim()) discoveredRaw.push(item.id.trim());
+      }
+    } else if (Array.isArray(payload?.models)) {
+      for (const item of payload.models) {
+        const id = (item.id ?? item.name ?? '').replace(/^models\//, '').trim();
+        if (id) discoveredRaw.push(id);
+      }
+    }
+
+    if (manualModels.length > 0) {
+      const models = buildCustomProviderModels(req.id, req.apiFormat, manualModels);
+      return {
+        ok: true,
+        latencyMs,
+        message: `Connected to ${req.name} (${latencyMs} ms) — loaded ${models.length} configured model${models.length === 1 ? '' : 's'}${discoveredRaw.length > 0 ? ` (${discoveredRaw.length} advertised)` : ''}.`,
+        models,
+        rawCount: discoveredRaw.length || models.length,
+      };
+    }
+
+    const chatCandidates = discoveredRaw.filter(
+      (id) => !/embedding|whisper|tts|dall-e|moderation|imagen|veo|audio|realtime|rerank/i.test(id),
+    );
+    const chosen = (chatCandidates.length > 0 ? chatCandidates : discoveredRaw).slice(0, 4);
+    if (chosen.length === 0) {
+      return {
+        ok: false,
+        latencyMs,
+        message: `Reached ${req.name}, but /models returned no models. Enter at least one model ID explicitly.`,
+        models: [],
+        rawCount: 0,
+      };
+    }
+
+    const models = buildCustomProviderModels(req.id, req.apiFormat, chosen);
+    return {
+      ok: true,
+      latencyMs,
+      message: `Connected to ${req.name} (${latencyMs} ms) — loaded ${models.length} live model${models.length === 1 ? '' : 's'} from ${discoveredRaw.length} available.`,
+      models,
+      rawCount: discoveredRaw.length,
+    };
+  } catch (err) {
+    const latencyMs = Date.now() - start;
+    const msg = err instanceof Error ? err.message : 'Network error';
+    return {
+      ok: false,
+      latencyMs,
+      message: `Could not reach ${req.name} at ${baseUrl}: ${msg}`,
+      models: [],
+      rawCount: 0,
+    };
+  }
+}
+
+/**
  * Invokes the actual configured LLM provider API with the agent's system prompt,
  * selected model, and temperature.
  */
@@ -386,15 +535,27 @@ export async function invokeLiveModel(req: LiveInvokeRequest): Promise<LiveInvok
   const start = Date.now();
   const maxTokens = req.maxOutputTokens ?? 512;
   const temperature = req.temperature ?? 0.2;
+  const trimmedKey = req.apiKey?.trim() ?? '';
 
-  if (req.provider === 'anthropic') {
-    const res = await fetch('https://api.anthropic.com/v1/messages', {
+  const apiFormat: CustomProviderApiFormat =
+    req.apiFormat ??
+    (req.provider === 'anthropic'
+      ? 'anthropic-compatible'
+      : req.provider === 'google'
+        ? 'google-compatible'
+        : 'openai-compatible');
+
+  if (apiFormat === 'anthropic-compatible') {
+    const baseUrl = req.baseUrl ? normalizeCustomBaseUrl(req.baseUrl) : 'https://api.anthropic.com/v1';
+    const headers: Record<string, string> = {
+      'anthropic-version': '2023-06-01',
+      'content-type': 'application/json',
+    };
+    if (trimmedKey) headers['x-api-key'] = trimmedKey;
+
+    const res = await fetch(`${baseUrl}/messages`, {
       method: 'POST',
-      headers: {
-        'x-api-key': req.apiKey,
-        'anthropic-version': '2023-06-01',
-        'content-type': 'application/json',
-      },
+      headers,
       body: JSON.stringify({
         model: req.model,
         max_tokens: maxTokens,
@@ -406,7 +567,7 @@ export async function invokeLiveModel(req: LiveInvokeRequest): Promise<LiveInvok
     });
     const latencyMs = Date.now() - start;
     if (!res.ok) {
-      throw new Error(`Anthropic API error (${res.status}): ${await readErrorMessage(res)}`);
+      throw new Error(`${req.provider} API error (${res.status}): ${await readErrorMessage(res)}`);
     }
     const data = (await res.json()) as {
       content?: { type: string; text?: string }[];
@@ -421,7 +582,7 @@ export async function invokeLiveModel(req: LiveInvokeRequest): Promise<LiveInvok
     const inputTokens = data.usage?.input_tokens ?? 0;
     const outputTokens = data.usage?.output_tokens ?? 0;
     return {
-      provider: 'anthropic',
+      provider: req.provider,
       model: data.model ?? req.model,
       text: text || '(Empty response)',
       inputTokens,
@@ -431,34 +592,38 @@ export async function invokeLiveModel(req: LiveInvokeRequest): Promise<LiveInvok
     };
   }
 
-  if (req.provider === 'openai') {
-    const isReasoningModel = /^(o1|o3|o4|gpt-5)/i.test(req.model);
+  if (apiFormat === 'openai-compatible') {
+    const baseUrl = req.baseUrl ? normalizeCustomBaseUrl(req.baseUrl) : 'https://api.openai.com/v1';
+    const isOpenAiReasoningModel =
+      req.provider === 'openai' && /^(o1|o3|o4|gpt-5)/i.test(req.model);
     const body: Record<string, unknown> = {
       model: req.model,
       messages: [
-        { role: isReasoningModel ? 'developer' : 'system', content: req.systemPrompt },
+        { role: isOpenAiReasoningModel ? 'developer' : 'system', content: req.systemPrompt },
         { role: 'user', content: req.userPrompt },
       ],
     };
-    if (isReasoningModel) {
+    if (isOpenAiReasoningModel) {
       body.max_completion_tokens = maxTokens;
     } else {
       body.max_tokens = maxTokens;
       body.temperature = temperature;
     }
 
-    const res = await fetch('https://api.openai.com/v1/chat/completions', {
+    const headers: Record<string, string> = {
+      'content-type': 'application/json',
+    };
+    if (trimmedKey) headers.Authorization = `Bearer ${trimmedKey}`;
+
+    const res = await fetch(`${baseUrl}/chat/completions`, {
       method: 'POST',
-      headers: {
-        Authorization: `Bearer ${req.apiKey}`,
-        'content-type': 'application/json',
-      },
+      headers,
       body: JSON.stringify(body),
       signal: AbortSignal.timeout(INVOKE_TIMEOUT_MS),
     });
     const latencyMs = Date.now() - start;
     if (!res.ok) {
-      throw new Error(`OpenAI API error (${res.status}): ${await readErrorMessage(res)}`);
+      throw new Error(`${req.provider} API error (${res.status}): ${await readErrorMessage(res)}`);
     }
     const data = (await res.json()) as {
       choices?: { message?: { content?: string } }[];
@@ -469,7 +634,7 @@ export async function invokeLiveModel(req: LiveInvokeRequest): Promise<LiveInvok
     const inputTokens = data.usage?.prompt_tokens ?? 0;
     const outputTokens = data.usage?.completion_tokens ?? 0;
     return {
-      provider: 'openai',
+      provider: req.provider,
       model: data.model ?? req.model,
       text: text || '(Empty response)',
       inputTokens,
@@ -479,16 +644,21 @@ export async function invokeLiveModel(req: LiveInvokeRequest): Promise<LiveInvok
     };
   }
 
-  // Google Gemini
+  // Google Gemini-compatible
+  const baseUrl = req.baseUrl
+    ? normalizeCustomBaseUrl(req.baseUrl)
+    : 'https://generativelanguage.googleapis.com/v1beta';
   const cleanModel = req.model.replace(/^models\//, '');
+  const headers: Record<string, string> = {
+    'content-type': 'application/json',
+  };
+  if (trimmedKey) headers['x-goog-api-key'] = trimmedKey;
+
   const res = await fetch(
-    `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(cleanModel)}:generateContent`,
+    `${baseUrl}/models/${encodeURIComponent(cleanModel)}:generateContent`,
     {
       method: 'POST',
-      headers: {
-        'x-goog-api-key': req.apiKey,
-        'content-type': 'application/json',
-      },
+      headers,
       body: JSON.stringify({
         systemInstruction: {
           parts: [{ text: req.systemPrompt }],
@@ -509,7 +679,7 @@ export async function invokeLiveModel(req: LiveInvokeRequest): Promise<LiveInvok
   );
   const latencyMs = Date.now() - start;
   if (!res.ok) {
-    throw new Error(`Google Gemini API error (${res.status}): ${await readErrorMessage(res)}`);
+    throw new Error(`${req.provider} API error (${res.status}): ${await readErrorMessage(res)}`);
   }
   const data = (await res.json()) as {
     candidates?: { content?: { parts?: { text?: string }[] } }[];
@@ -523,7 +693,7 @@ export async function invokeLiveModel(req: LiveInvokeRequest): Promise<LiveInvok
   const inputTokens = data.usageMetadata?.promptTokenCount ?? 0;
   const outputTokens = data.usageMetadata?.candidatesTokenCount ?? 0;
   return {
-    provider: 'google',
+    provider: req.provider,
     model: data.modelVersion ?? cleanModel,
     text: text || '(Empty response)',
     inputTokens,

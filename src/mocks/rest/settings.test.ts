@@ -1,10 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
+  CustomProviderMutationResponseSchema,
   IntegrationSchema,
   PoliciesSchema,
   PreflightResultSchema,
   ProjectSchema,
   ProjectTokenSchema,
+  ProviderGatewayViewSchema,
   REQUIRED_PAT_PERMISSIONS,
   RepositorySchema,
   RotateTokenResponseSchema,
@@ -12,6 +14,7 @@ import {
   VaultKeySchema,
   type AuditEntry,
   type Budget,
+  type CustomProviderMutationResponse,
   type Integration,
   type Me,
   type Paged,
@@ -21,6 +24,7 @@ import {
   type Problem,
   type Project,
   type ProjectToken,
+  type ProviderGatewayView,
   type Release,
   type ReproBundle,
   type Repository,
@@ -329,6 +333,83 @@ describe('integrations', () => {
       expect(res.status).toBe(422);
       expect(res.body.errors?.[0]?.path).toBe('value');
       expect((await rotate('anthropic', '   ')).status).toBe(422);
+    });
+  });
+
+  describe('custom model providers', () => {
+    const CUSTOM_SECRET = 'sk-or-v1-MYCUSTOMSECRETKEY998877';
+
+    it('is for an admin', async () => {
+      await expectNeeds('admin', 'POST', '/providers/custom', {
+        name: 'OpenRouter',
+        apiFormat: 'openai-compatible',
+        baseUrl: 'https://openrouter.ai/api/v1',
+        models: ['anthropic/claude-sonnet-4'],
+      });
+    });
+
+    it('creates, updates, rotates key, and deletes a custom provider without leaking its API key', async () => {
+      const created = await w.call<CustomProviderMutationResponse>('POST', '/providers/custom', {
+        role: 'admin',
+        body: {
+          name: 'OpenRouter',
+          apiFormat: 'openai-compatible',
+          baseUrl: 'https://openrouter.ai/api/v1/chat/completions',
+          apiKey: CUSTOM_SECRET,
+          models: ['anthropic/claude-sonnet-4', 'openai/gpt-4.1'],
+        },
+      });
+      expect(created.status).toBe(201);
+      const parsedCreated = CustomProviderMutationResponseSchema.parse(created.body);
+      expect(parsedCreated.provider.id).toBe('openrouter');
+      expect(parsedCreated.provider.baseUrl).toBe('https://openrouter.ai/api/v1');
+      expect(parsedCreated.provider.keyHint).toBe('sk-o••••8877');
+      expect(parsedCreated.gateway.activeProvider).toBe('openrouter');
+      expect(parsedCreated.gateway.modelsByProvider.openrouter?.map((m) => m.pinnedModel)).toEqual([
+        'anthropic/claude-sonnet-4',
+        'openai/gpt-4.1',
+      ]);
+
+      // Never exposes raw API key anywhere
+      const seen = await everywhere();
+      expect(seen).not.toContain('MYCUSTOMSECRETKEY');
+      expect(JSON.stringify(created.body)).not.toContain('MYCUSTOMSECRETKEY');
+
+      // Appears in /integrations and accepts key rotation via PUT /integrations/:id/key
+      expect((await byId('openrouter')).category).toBe('Model provider');
+      const rotateRes = await w.call('PUT', '/integrations/openrouter/key', {
+        role: 'admin',
+        body: { value: 'sk-or-v1-ROTATEDSECRET445566' },
+      });
+      expect(rotateRes.status).toBe(204);
+
+      // Can update endpoint and models via PATCH /providers/custom/:id
+      const updated = await w.call<CustomProviderMutationResponse>('PATCH', '/providers/custom/openrouter', {
+        role: 'admin',
+        body: {
+          name: 'OpenRouter Prod',
+          models: ['deepseek/deepseek-r1'],
+        },
+      });
+      expect(updated.status).toBe(200);
+      expect(updated.body.provider.name).toBe('OpenRouter Prod');
+      expect(updated.body.gateway.modelsByProvider.openrouter?.map((m) => m.pinnedModel)).toEqual([
+        'deepseek/deepseek-r1',
+      ]);
+
+      // Rejects deleting built-in providers
+      const badDelete = await w.call<Problem>('DELETE', '/providers/custom/anthropic', { role: 'admin' });
+      expect(badDelete.status).toBe(422);
+
+      // Deletes custom provider and falls back activeProvider cleanly
+      const deleted = await w.call<ProviderGatewayView>('DELETE', '/providers/custom/openrouter', {
+        role: 'admin',
+      });
+      expect(deleted.status).toBe(200);
+      const parsedGateway = ProviderGatewayViewSchema.parse(deleted.body);
+      expect(parsedGateway.customProviders).toEqual([]);
+      expect(parsedGateway.activeProvider).not.toBe('openrouter');
+      expect((await list()).some((i) => i.id === 'openrouter')).toBe(false);
     });
   });
 });

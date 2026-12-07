@@ -1,5 +1,8 @@
 import type { DatabaseSync } from 'node:sqlite';
-import { PROVIDER_META, PROVIDER_ORDER, type ModelProviderId } from '../../src/domain/providerModels';
+import {
+  PROVIDER_META,
+  isBuiltInProvider,
+} from '../../src/domain/providerModels';
 import type { Store } from '../../src/mocks/backend/store';
 import { seedWorld } from '../../src/mocks/seeds';
 import { getProviderGatewayView, listConfiguredProviders } from '../llm/vault';
@@ -12,10 +15,10 @@ function syncProviderIntegrationsFromVault(db: DatabaseSync, store: Store): void
     const gateway = getProviderGatewayView(db, ps.project.id);
 
     for (const integration of ps.integrations) {
-      if (!PROVIDER_ORDER.includes(integration.id as ModelProviderId)) continue;
-      const providerId = integration.id as ModelProviderId;
+      if (!isBuiltInProvider(integration.id)) continue;
+      const providerId = integration.id;
       const savedAt = configuredMap.get(providerId);
-      const liveModels = gateway.modelsByProvider[providerId];
+      const liveModels = gateway.modelsByProvider[providerId] ?? [];
 
       if (savedAt) {
         integration.status = 'connected';
@@ -30,13 +33,40 @@ function syncProviderIntegrationsFromVault(db: DatabaseSync, store: Store): void
       }
     }
 
-    // Sync active provider routing onto agents if a live key is configured
+    // Hydrate custom model providers saved in SQLite into the project's integrations list
+    for (const custom of gateway.customProviders) {
+      const savedAt = configuredMap.get(custom.id) ?? null;
+      const liveModels = gateway.modelsByProvider[custom.id] ?? [];
+      const connected = Boolean(savedAt) || !custom.requiresApiKey;
+      const details = `${custom.baseUrl} · ${liveModels.map((m) => m.shortLabel).join(', ')}`;
+      const existing = ps.integrations.find((i) => i.id === custom.id);
+      if (existing) {
+        existing.name = custom.name;
+        existing.status = connected ? 'connected' : 'disconnected';
+        existing.enabled = connected;
+        existing.lastVerifiedAt = savedAt;
+        existing.details = details;
+      } else {
+        ps.integrations.push({
+          id: custom.id,
+          name: custom.name,
+          category: 'Model provider',
+          status: connected ? 'connected' : 'disconnected',
+          enabled: connected,
+          details,
+          lastVerifiedAt: savedAt,
+          webhookUrl: null,
+        });
+      }
+    }
+
+    // Sync active provider routing onto agents if a live provider is connected
     if (gateway.liveConnected) {
       for (const agent of ps.agents) {
         const active = agent.versions.find((v) => v.status === 'active') ?? agent.versions[agent.versions.length - 1];
         if (!active) continue;
         const boundOptionId = gateway.agentModels[agent.id];
-        const lineup = gateway.modelsByProvider[gateway.activeProvider];
+        const lineup = gateway.modelsByProvider[gateway.activeProvider] ?? [];
         const boundOption = lineup.find((m) => m.id === boundOptionId) ?? lineup[0];
         if (boundOption) {
           active.config.model.primary = boundOption.catalogModelId;

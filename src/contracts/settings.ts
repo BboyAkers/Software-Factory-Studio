@@ -2,7 +2,7 @@ import { z } from 'zod';
 import { IsoSchema } from './common';
 import { GateIdSchema } from './gate';
 
-export const IntegrationIdSchema = z.enum([
+export const BUILT_IN_INTEGRATION_IDS = [
   'github',
   'slack',
   'anthropic',
@@ -11,6 +11,11 @@ export const IntegrationIdSchema = z.enum([
   'semgrep',
   'sentry',
   'datadog',
+] as const;
+
+export const IntegrationIdSchema = z.union([
+  z.enum(BUILT_IN_INTEGRATION_IDS),
+  z.string().regex(/^[a-z0-9][a-z0-9-]{1,48}$/),
 ]);
 export type IntegrationId = z.infer<typeof IntegrationIdSchema>;
 

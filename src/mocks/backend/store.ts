@@ -4,6 +4,7 @@ import type {
   AgentStatus,
   AuditEntry,
   Contract,
+  CustomProviderConfig,
   DagNode,
   Deployment,
   Envelope,
@@ -32,6 +33,7 @@ import type {
 } from '../../contracts';
 import { ReservationLedger } from '../../domain/budget';
 import type { WarnEvent } from '../../domain/kpis';
+import type { ProviderModelOption } from '../../domain/providerModels';
 
 export interface Actor {
   id: string;
@@ -207,6 +209,12 @@ export interface ProjectState {
 
   agents: AgentRecord[];
   integrations: Integration[];
+  customProviders: CustomProviderConfig[];
+  providerGateway: {
+    activeProvider: string | null;
+    modelsByProvider: Record<string, ProviderModelOption[]>;
+    agentModels: Record<string, string>;
+  };
   policies: Policies;
   token: { info: ProjectToken; hash: string };
   vault: VaultKey[];
@@ -303,6 +311,12 @@ export function createProjectState(store: Store, project: Project, nowMs: number
     },
     agents: [],
     integrations: [],
+    customProviders: [],
+    providerGateway: {
+      activeProvider: null,
+      modelsByProvider: {},
+      agentModels: {},
+    },
     policies: {
       autoMergeVerifiedPRs: false,
       humanSignoffP0P1Schema: true,

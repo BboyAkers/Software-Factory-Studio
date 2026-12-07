@@ -1,9 +1,10 @@
 import { Avatar, Badge, Button, Card, StatusDot, cx } from '../../../components/ui';
 import type { Agent } from '../../../contracts';
 import {
-  PROVIDER_META,
   PROVIDER_MODELS,
   defaultModelForAgent,
+  getModelsForProvider,
+  getProviderMeta,
   type ModelProviderId,
   type ProviderModelOption,
 } from '../../../domain/providerModels';
@@ -24,6 +25,7 @@ interface AgentCardProps {
   agent: Agent;
   isLead?: boolean;
   activeProvider?: ModelProviderId;
+  providerName?: string;
   availableModels?: readonly ProviderModelOption[];
   selectedModelId: string;
   onSelectModel: (modelId: string) => void;
@@ -40,7 +42,8 @@ export function AgentCard({
   agent,
   isLead = false,
   activeProvider = 'anthropic',
-  availableModels = PROVIDER_MODELS[activeProvider],
+  providerName,
+  availableModels,
   selectedModelId,
   onSelectModel,
   onRunNow,
@@ -51,11 +54,14 @@ export function AgentCard({
   canTuneAllowed = true,
   isOffline = false,
 }: AgentCardProps) {
+  const models = availableModels && availableModels.length > 0
+    ? availableModels
+    : getModelsForProvider(activeProvider);
   const roleColorClass = (agent.color && AGENT_ROLE_COLOR[agent.color]) ?? 'text-fluent-blue-light';
-  const fallbackModel = defaultModelForAgent(agent.id, activeProvider);
+  const fallbackModel = defaultModelForAgent(agent.id, activeProvider, models);
   const activeModelOption =
-    availableModels.find((m) => m.id === selectedModelId) ?? fallbackModel;
-  const providerMeta = PROVIDER_META[activeProvider];
+    models.find((m) => m.id === selectedModelId) ?? fallbackModel;
+  const resolvedProviderName = providerName ?? getProviderMeta(activeProvider).name;
 
   const description =
     agent.responsibilities[0] ??
@@ -132,8 +138,8 @@ export function AgentCard({
             />
             <span className="capitalize">{agent.status}</span>
           </div>
-          <span className="font-mono text-[10px] font-bold tracking-[0.12em] uppercase text-on-surface-muted">
-            {providerMeta.name} · MODEL
+          <span className="font-mono text-[10px] font-bold tracking-[0.12em] uppercase text-on-surface-muted truncate">
+            {resolvedProviderName} · MODEL
           </span>
         </div>
 
@@ -142,11 +148,11 @@ export function AgentCard({
           role="radiogroup"
           aria-label={`${agent.name} primary model`}
           style={{
-            gridTemplateColumns: `repeat(${Math.max(1, availableModels.length)}, minmax(0, 1fr))`,
+            gridTemplateColumns: `repeat(${Math.min(4, Math.max(1, models.length))}, minmax(0, 1fr))`,
           }}
           className="grid gap-1 rounded-md border border-fluent-border bg-black/30 p-1"
         >
-          {availableModels.map((model) => {
+          {models.map((model) => {
             const isSelected = activeModelOption.id === model.id;
             return (
               <button

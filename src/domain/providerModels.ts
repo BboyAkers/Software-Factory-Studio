@@ -1,9 +1,62 @@
 import { createStore, useStore } from '../api/state';
-import type { Agent, Integration, ModelId } from '../contracts';
+import type {
+  Agent,
+  BuiltInModelProviderId,
+  CustomProviderApiFormat,
+  CustomProviderConfig,
+  Integration,
+  ModelId,
+} from '../contracts';
 
-export type ModelProviderId = 'anthropic' | 'openai' | 'google';
+export type { BuiltInModelProviderId, CustomProviderApiFormat, CustomProviderConfig };
 
-export const PROVIDER_ORDER: readonly ModelProviderId[] = ['anthropic', 'openai', 'google'];
+export type ModelProviderId = BuiltInModelProviderId | (string & {});
+
+export const PROVIDER_ORDER: readonly BuiltInModelProviderId[] = ['anthropic', 'openai', 'google'];
+
+const RESERVED_INTEGRATION_IDS = new Set([
+  'anthropic',
+  'openai',
+  'google',
+  'github',
+  'slack',
+  'semgrep',
+  'sentry',
+  'datadog',
+]);
+
+export function isBuiltInProvider(id: string): id is BuiltInModelProviderId {
+  return id === 'anthropic' || id === 'openai' || id === 'google';
+}
+
+export const API_FORMAT_META: Record<
+  CustomProviderApiFormat,
+  {
+    label: string;
+    shortLabel: string;
+    defaultPlaceholderUrl: string;
+    endpointHint: string;
+  }
+> = {
+  'openai-compatible': {
+    label: 'OpenAI-compatible (/chat/completions)',
+    shortLabel: 'OpenAI-compatible',
+    defaultPlaceholderUrl: 'https://openrouter.ai/api/v1',
+    endpointHint: 'Calls GET {baseUrl}/models and POST {baseUrl}/chat/completions.',
+  },
+  'anthropic-compatible': {
+    label: 'Anthropic-compatible (/messages)',
+    shortLabel: 'Anthropic-compatible',
+    defaultPlaceholderUrl: 'https://api.anthropic.com/v1',
+    endpointHint: 'Calls GET {baseUrl}/models and POST {baseUrl}/messages.',
+  },
+  'google-compatible': {
+    label: 'Google Gemini-compatible (:generateContent)',
+    shortLabel: 'Gemini-compatible',
+    defaultPlaceholderUrl: 'https://generativelanguage.googleapis.com/v1beta',
+    endpointHint: 'Calls GET {baseUrl}/models and POST {baseUrl}/models/{model}:generateContent.',
+  },
+};
 
 export interface ProviderMeta {
   id: ModelProviderId;
@@ -11,9 +64,13 @@ export interface ProviderMeta {
   modelLabel: string;
   keyPrefix: string;
   placeholder: string;
+  isCustom?: boolean;
+  apiFormat?: CustomProviderApiFormat;
+  baseUrl?: string;
+  requiresApiKey?: boolean;
 }
 
-export const PROVIDER_META: Record<ModelProviderId, ProviderMeta> = {
+export const PROVIDER_META: Record<BuiltInModelProviderId, ProviderMeta> = {
   anthropic: {
     id: 'anthropic',
     name: 'Anthropic',
@@ -37,6 +94,102 @@ export const PROVIDER_META: Record<ModelProviderId, ProviderMeta> = {
   },
 };
 
+export function getProviderMeta(
+  id: ModelProviderId,
+  customProviders?: readonly CustomProviderConfig[],
+): ProviderMeta {
+  if (isBuiltInProvider(id)) {
+    return PROVIDER_META[id];
+  }
+  const custom = customProviders?.find((c) => c.id === id);
+  if (custom) {
+    return {
+      id: custom.id,
+      name: custom.name,
+      modelLabel: custom.modelLabel,
+      keyPrefix: '',
+      placeholder: custom.requiresApiKey ? 'Paste API key...' : 'Optional API key (leave blank if local)',
+      isCustom: true,
+      apiFormat: custom.apiFormat,
+      baseUrl: custom.baseUrl,
+      requiresApiKey: custom.requiresApiKey,
+    };
+  }
+  return {
+    id,
+    name: id,
+    modelLabel: 'Custom models',
+    keyPrefix: '',
+    placeholder: 'Paste API key...',
+    isCustom: true,
+  };
+}
+
+export function catalogModelForApiFormat(apiFormat: CustomProviderApiFormat): ModelId {
+  switch (apiFormat) {
+    case 'anthropic-compatible':
+      return 'anthropic/claude-sonnet';
+    case 'google-compatible':
+      return 'google/gemini-2.5-pro';
+    case 'openai-compatible':
+    default:
+      return 'openai/gpt-4o';
+  }
+}
+
+export function normalizeCustomBaseUrl(rawUrl: string): string {
+  let cleaned = rawUrl.trim().replace(/\/+$/, '');
+  cleaned = cleaned.replace(/\/chat\/completions$/i, '');
+  cleaned = cleaned.replace(/\/messages$/i, '');
+  cleaned = cleaned.replace(/\/models$/i, '');
+  return cleaned.replace(/\/+$/, '');
+}
+
+export function slugifyProviderId(name: string, existingIds: readonly string[] = []): string {
+  const baseSlug = name
+    .toLowerCase()
+    .trim()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 36)
+    .replace(/-+$/, '');
+
+  let candidate = baseSlug.length >= 2 ? baseSlug : `custom-${baseSlug || 'provider'}`;
+  if (RESERVED_INTEGRATION_IDS.has(candidate)) {
+    candidate = `custom-${candidate}`;
+  }
+
+  const taken = new Set([...RESERVED_INTEGRATION_IDS, ...existingIds]);
+  if (!taken.has(candidate)) return candidate;
+
+  let suffix = 2;
+  while (taken.has(`${candidate}-${suffix}`)) {
+    suffix += 1;
+  }
+  return `${candidate}-${suffix}`;
+}
+
+export function shortLabelForModel(rawModelId: string): string {
+  const trimmed = rawModelId.trim().replace(/^models\//, '');
+  const leaf = trimmed.includes('/') ? trimmed.slice(trimmed.lastIndexOf('/') + 1) : trimmed;
+  const compact = leaf.replace(/-(instruct|preview|latest|chat)$/i, '');
+  if (compact.length <= 16) return compact;
+  return `${compact.slice(0, 15)}…`;
+}
+
+export function parseModelInputList(raw: string): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const part of raw.split(/[\n,]+/)) {
+    const trimmed = part.trim();
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    out.push(trimmed);
+    if (out.length >= 12) break;
+  }
+  return out;
+}
+
 export interface ProviderModelOption {
   /** Unique option identifier within the provider catalog */
   id: string;
@@ -54,7 +207,46 @@ export interface ProviderModelOption {
   tier: 'flagship' | 'balanced' | 'specialized' | 'fast';
 }
 
-export const PROVIDER_MODELS: Record<ModelProviderId, readonly ProviderModelOption[]> = {
+const TIER_SEQUENCE: readonly ProviderModelOption['tier'][] = [
+  'flagship',
+  'balanced',
+  'specialized',
+  'fast',
+];
+
+export function buildCustomProviderModels(
+  providerId: string,
+  apiFormat: CustomProviderApiFormat,
+  rawModels: readonly string[],
+): ProviderModelOption[] {
+  const cleaned = rawModels
+    .map((m) => m.trim())
+    .filter((m, idx, arr) => m.length > 0 && arr.indexOf(m) === idx)
+    .slice(0, 12);
+
+  const effective = cleaned.length > 0 ? cleaned : ['default-model'];
+  const catalogModelId = catalogModelForApiFormat(apiFormat);
+
+  return effective.map((rawId, idx): ProviderModelOption => {
+    const tier: ProviderModelOption['tier'] =
+      effective.length === 1
+        ? 'balanced'
+        : idx === effective.length - 1 && effective.length >= 2
+          ? 'fast'
+          : (TIER_SEQUENCE[idx] ?? 'balanced');
+    return {
+      id: `${providerId}/${rawId}`,
+      catalogModelId,
+      provider: providerId,
+      shortLabel: shortLabelForModel(rawId),
+      displayName: rawId,
+      pinnedModel: rawId,
+      tier,
+    };
+  });
+}
+
+export const PROVIDER_MODELS: Record<BuiltInModelProviderId, readonly ProviderModelOption[]> = {
   anthropic: [
     {
       id: 'anthropic/claude-opus',
@@ -180,16 +372,27 @@ export const KNOWN_AGENT_IDS = [
   'sentrywatch',
 ] as const;
 
-export function getModelsForProvider(provider: ModelProviderId): readonly ProviderModelOption[] {
-  return PROVIDER_MODELS[provider] ?? PROVIDER_MODELS.anthropic;
+export function getModelsForProvider(
+  provider: ModelProviderId,
+  modelsByProvider?: Record<string, readonly ProviderModelOption[]>,
+): readonly ProviderModelOption[] {
+  const fromMap = modelsByProvider?.[provider];
+  if (fromMap && fromMap.length > 0) return fromMap;
+  if (isBuiltInProvider(provider)) return PROVIDER_MODELS[provider];
+  return PROVIDER_MODELS.anthropic;
 }
 
 /**
  * Maps each specialist in the Software Factory crew to its recommended model tier
  * within the active provider's model lineup.
  */
-export function defaultModelForAgent(agentId: string, provider: ModelProviderId): ProviderModelOption {
-  const models = getModelsForProvider(provider);
+export function defaultModelForAgent(
+  agentId: string,
+  provider: ModelProviderId,
+  customModels?: readonly ProviderModelOption[],
+): ProviderModelOption {
+  const models =
+    customModels && customModels.length > 0 ? customModels : getModelsForProvider(provider);
   const flagship = models.find((m) => m.tier === 'flagship') ?? models[0]!;
   const balanced = models.find((m) => m.tier === 'balanced') ?? models[1] ?? models[0]!;
   const specialized = models.find((m) => m.tier === 'specialized') ?? balanced;
@@ -215,11 +418,15 @@ export function findProviderModelOption(
   provider: ModelProviderId,
   optionIdOrCatalogId: string,
   agentId?: string,
+  customModels?: readonly ProviderModelOption[],
 ): ProviderModelOption {
-  const models = getModelsForProvider(provider);
-  const exact = models.find((m) => m.id === optionIdOrCatalogId);
+  const models =
+    customModels && customModels.length > 0 ? customModels : getModelsForProvider(provider);
+  const exact = models.find(
+    (m) => m.id === optionIdOrCatalogId || m.pinnedModel === optionIdOrCatalogId,
+  );
   if (exact) return exact;
-  if (agentId) return defaultModelForAgent(agentId, provider);
+  if (agentId) return defaultModelForAgent(agentId, provider, models);
   const byCatalog = models.find((m) => m.catalogModelId === optionIdOrCatalogId);
   return byCatalog ?? models[1] ?? models[0]!;
 }
@@ -269,11 +476,12 @@ export function activateProviderForProject(
   projectId: string,
   provider: ModelProviderId,
   agentIds: readonly string[] = KNOWN_AGENT_IDS,
+  customModels?: readonly ProviderModelOption[],
 ): void {
   if (!projectId) return;
   const defaults: Record<string, string> = {};
   for (const id of agentIds) {
-    defaults[id] = defaultModelForAgent(id, provider).id;
+    defaults[id] = defaultModelForAgent(id, provider, customModels).id;
   }
 
   providerGatewayStore.set((prev) => {
@@ -371,16 +579,22 @@ export function resolveActiveProvider(
   integrations?: readonly Integration[],
   agents?: readonly Agent[],
   storeState: ProviderGatewayState = providerGatewayStore.get(),
+  customProviders?: readonly CustomProviderConfig[],
 ): ModelProviderId {
+  const knownCustomIds = new Set<string>([
+    ...(customProviders?.map((c) => c.id) ?? []),
+    ...(integrations?.filter((i) => i.category === 'Model provider').map((i) => i.id) ?? []),
+  ]);
+
   const explicit = storeState.activeProviderByProject[projectId];
-  if (explicit && PROVIDER_ORDER.includes(explicit)) {
+  if (explicit && (isBuiltInProvider(explicit) || knownCustomIds.has(explicit))) {
     return explicit;
   }
 
   if (integrations && integrations.length > 0) {
     const providerItems = integrations.filter(
-      (i): i is Integration & { id: ModelProviderId } =>
-        PROVIDER_ORDER.includes(i.id as ModelProviderId) &&
+      (i) =>
+        (isBuiltInProvider(i.id) || i.category === 'Model provider') &&
         i.enabled &&
         i.status === 'connected' &&
         Boolean(i.lastVerifiedAt),
@@ -410,4 +624,3 @@ export function resolveActiveProvider(
 export function useProviderGateway() {
   return useStore(providerGatewayStore);
 }
-

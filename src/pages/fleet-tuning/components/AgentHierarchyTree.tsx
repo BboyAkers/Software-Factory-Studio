@@ -10,6 +10,7 @@ interface AgentHierarchyTreeProps {
   leadAgent?: Agent;
   specialists: Agent[];
   activeProvider: ModelProviderId;
+  providerName?: string;
   availableModels: readonly ProviderModelOption[];
   modelPreferences: Record<string, string>;
   onSelectModel: (agentId: string, modelId: string) => void;
@@ -26,6 +27,7 @@ export function AgentHierarchyTree({
   leadAgent,
   specialists,
   activeProvider,
+  providerName,
   availableModels,
   modelPreferences,
   onSelectModel,
@@ -46,10 +48,11 @@ export function AgentHierarchyTree({
             agent={leadAgent}
             isLead
             activeProvider={activeProvider}
+            providerName={providerName}
             availableModels={availableModels}
             selectedModelId={
               modelPreferences[leadAgent.id] ??
-              defaultModelForAgent(leadAgent.id, activeProvider).id
+              defaultModelForAgent(leadAgent.id, activeProvider, availableModels).id
             }
             onSelectModel={(modelId) => onSelectModel(leadAgent.id, modelId)}
             onRunNow={() => onRunAgent(leadAgent.id)}
@@ -89,10 +92,11 @@ export function AgentHierarchyTree({
             key={specialist.id}
             agent={specialist}
             activeProvider={activeProvider}
+            providerName={providerName}
             availableModels={availableModels}
             selectedModelId={
               modelPreferences[specialist.id] ??
-              defaultModelForAgent(specialist.id, activeProvider).id
+              defaultModelForAgent(specialist.id, activeProvider, availableModels).id
             }
             onSelectModel={(modelId) => onSelectModel(specialist.id, modelId)}
             onRunNow={() => onRunAgent(specialist.id)}

@@ -1,11 +1,22 @@
 import type { HttpHandler } from 'msw/http';
 import { z } from 'zod';
-import { ConnectRequestSchema, GateIdSchema, ModelProviderIdSchema, PutVaultKeyRequestSchema, UpdatePoliciesRequestSchema, UpdateSlackRequestSchema } from '../../contracts';
-import { PROVIDER_MODELS, PROVIDER_ORDER, type ModelProviderId } from '../../domain/providerModels';
+import {
+  ConnectRequestSchema,
+  CreateCustomProviderRequestSchema,
+  GateIdSchema,
+  ModelProviderIdSchema,
+  PutVaultKeyRequestSchema,
+  UpdateCustomProviderRequestSchema,
+  UpdatePoliciesRequestSchema,
+  UpdateSlackRequestSchema,
+} from '../../contracts';
 import { connectProject, disconnectProject, runPreflight } from '../backend/connect';
 import {
+  createCustomProvider,
+  deleteCustomProvider,
   deleteVaultKey,
   integrationById,
+  providerGatewayView,
   putVaultKey,
   revokeToken,
   rotateProviderKey,
@@ -15,7 +26,9 @@ import {
   slackView,
   testIntegration,
   tokenView,
+  updateCustomProvider,
   updatePolicies,
+  updateProviderGateway,
   updateSlack,
   vaultKeys,
 } from '../backend/settings';
@@ -38,28 +51,7 @@ export function settingsHandlers(r: Router): HttpHandler[] {
   return [
     r.get('/integrations', ({ ps }) => ps.integrations),
 
-    r.get('/providers/gateway', ({ ps }) => {
-      const configuredProviders = ps.integrations
-        .filter((i) => PROVIDER_ORDER.includes(i.id as ModelProviderId) && i.enabled && i.status === 'connected')
-        .map((i) => i.id as ModelProviderId);
-      const leadPrimary = ps.agents[0]?.versions.find((v) => v.status === 'active')?.config.model.primary ?? 'anthropic/claude-opus';
-      const activeProvider: ModelProviderId = leadPrimary.startsWith('openai/')
-        ? 'openai'
-        : leadPrimary.startsWith('google/')
-          ? 'google'
-          : 'anthropic';
-      return {
-        activeProvider,
-        configuredProviders,
-        modelsByProvider: {
-          anthropic: [...PROVIDER_MODELS.anthropic],
-          openai: [...PROVIDER_MODELS.openai],
-          google: [...PROVIDER_MODELS.google],
-        },
-        agentModels: {},
-        liveConnected: false,
-      };
-    }),
+    r.get('/providers/gateway', ({ ps }) => providerGatewayView(ps)),
 
     r.put(
       '/providers/gateway',
@@ -70,22 +62,34 @@ export function settingsHandlers(r: Router): HttpHandler[] {
           agentModels: z.record(z.string(), z.string()).optional(),
         }),
       },
-      ({ ps, body }) => {
-        const configuredProviders = ps.integrations
-          .filter((i) => PROVIDER_ORDER.includes(i.id as ModelProviderId) && i.enabled && i.status === 'connected')
-          .map((i) => i.id as ModelProviderId);
-        return {
-          activeProvider: body.activeProvider ?? 'anthropic',
-          configuredProviders,
-          modelsByProvider: {
-            anthropic: [...PROVIDER_MODELS.anthropic],
-            openai: [...PROVIDER_MODELS.openai],
-            google: [...PROVIDER_MODELS.google],
-          },
-          agentModels: body.agentModels ?? {},
-          liveConnected: false,
-        };
+      ({ ps, body }) => updateProviderGateway(ps, body),
+    ),
+
+    r.post(
+      '/providers/custom',
+      {
+        capability: 'integration.manage',
+        body: CreateCustomProviderRequestSchema,
+        status: 201,
       },
+      ({ ps, actor, body }) => createCustomProvider(ps, body, actor),
+    ),
+
+    r.patch(
+      '/providers/custom/:id',
+      {
+        capability: 'integration.manage',
+        body: UpdateCustomProviderRequestSchema,
+      },
+      ({ ps, actor, params, body }) => updateCustomProvider(ps, params.id ?? '', body, actor),
+    ),
+
+    r.delete(
+      '/providers/custom/:id',
+      {
+        capability: 'integration.manage',
+      },
+      ({ ps, actor, params }) => deleteCustomProvider(ps, params.id ?? '', actor),
     ),
 
     r.patch('/integrations/:id', { capability: 'integration.manage', body: ToggleSchema }, ({ ps, actor, params, body }) =>

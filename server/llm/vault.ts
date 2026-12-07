@@ -2,10 +2,14 @@ import { createCipheriv, createDecipheriv, createHash, randomBytes } from 'node:
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
+import type { CustomProviderApiFormat, CustomProviderConfig } from '../../src/contracts';
 import {
+  KNOWN_AGENT_IDS,
   PROVIDER_MODELS,
   PROVIDER_ORDER,
+  buildCustomProviderModels,
   defaultModelForAgent,
+  isBuiltInProvider,
   type ModelProviderId,
   type ProviderModelOption,
 } from '../../src/domain/providerModels';
@@ -43,7 +47,7 @@ function getVaultEncryptionKey(): Buffer {
   return cachedVaultKey;
 }
 
-function maskHint(rawKey: string): string {
+export function maskHint(rawKey: string): string {
   const trimmed = rawKey.trim();
   if (trimmed.length <= 8) return '••••';
   return `${trimmed.slice(0, 4)}••••${trimmed.slice(-4)}`;
@@ -88,6 +92,17 @@ export function saveProviderSecret(
   return { keyHint, updatedAt };
 }
 
+export function deleteProviderSecret(
+  db: DatabaseSync,
+  projectId: string,
+  providerId: ModelProviderId,
+): void {
+  db.prepare('DELETE FROM provider_secrets WHERE projectId = ? AND providerId = ?').run(
+    projectId,
+    providerId,
+  );
+}
+
 /**
  * Decrypts a stored provider API key strictly for server-side outbound LLM calls.
  */
@@ -119,28 +134,168 @@ export function getProviderSecret(
   }
 }
 
+interface CustomProviderRow {
+  id: string;
+  name: string;
+  apiFormat: string;
+  baseUrl: string;
+  modelLabel: string;
+  requiresApiKey: number;
+  createdAt: string;
+  updatedAt: string;
+  keyHint: string | null;
+}
+
+function mapCustomProviderRow(row: CustomProviderRow): CustomProviderConfig {
+  return {
+    id: row.id,
+    name: row.name,
+    apiFormat: row.apiFormat as CustomProviderApiFormat,
+    baseUrl: row.baseUrl,
+    modelLabel: row.modelLabel,
+    requiresApiKey: row.requiresApiKey !== 0,
+    keyHint: row.keyHint ?? null,
+    createdAt: row.createdAt,
+  };
+}
+
+export function listCustomProviders(
+  db: DatabaseSync,
+  projectId: string,
+): CustomProviderConfig[] {
+  const rows = db
+    .prepare(`
+      SELECT
+        cp.id,
+        cp.name,
+        cp.apiFormat,
+        cp.baseUrl,
+        cp.modelLabel,
+        cp.requiresApiKey,
+        cp.createdAt,
+        cp.updatedAt,
+        ps.keyHint
+      FROM custom_providers cp
+      LEFT JOIN provider_secrets ps
+        ON ps.projectId = cp.projectId AND ps.providerId = cp.id
+      WHERE cp.projectId = ?
+      ORDER BY cp.createdAt ASC, cp.id ASC
+    `)
+    .all(projectId) as unknown as CustomProviderRow[];
+
+  return rows.map(mapCustomProviderRow);
+}
+
+export function getCustomProvider(
+  db: DatabaseSync,
+  projectId: string,
+  providerId: string,
+): CustomProviderConfig | null {
+  const row = db
+    .prepare(`
+      SELECT
+        cp.id,
+        cp.name,
+        cp.apiFormat,
+        cp.baseUrl,
+        cp.modelLabel,
+        cp.requiresApiKey,
+        cp.createdAt,
+        cp.updatedAt,
+        ps.keyHint
+      FROM custom_providers cp
+      LEFT JOIN provider_secrets ps
+        ON ps.projectId = cp.projectId AND ps.providerId = cp.id
+      WHERE cp.projectId = ? AND cp.id = ?
+    `)
+    .get(projectId, providerId) as unknown as CustomProviderRow | undefined;
+
+  return row ? mapCustomProviderRow(row) : null;
+}
+
+export function upsertCustomProvider(
+  db: DatabaseSync,
+  projectId: string,
+  config: CustomProviderConfig,
+): CustomProviderConfig {
+  const updatedAt = new Date().toISOString();
+  db.prepare(`
+    INSERT INTO custom_providers (projectId, id, name, apiFormat, baseUrl, modelLabel, requiresApiKey, createdAt, updatedAt)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(projectId, id) DO UPDATE SET
+      name = excluded.name,
+      apiFormat = excluded.apiFormat,
+      baseUrl = excluded.baseUrl,
+      modelLabel = excluded.modelLabel,
+      requiresApiKey = excluded.requiresApiKey,
+      updatedAt = excluded.updatedAt;
+  `).run(
+    projectId,
+    config.id,
+    config.name,
+    config.apiFormat,
+    config.baseUrl,
+    config.modelLabel,
+    config.requiresApiKey ? 1 : 0,
+    config.createdAt,
+    updatedAt,
+  );
+
+  return getCustomProvider(db, projectId, config.id) ?? config;
+}
+
+export function deleteCustomProvider(
+  db: DatabaseSync,
+  projectId: string,
+  providerId: string,
+): boolean {
+  deleteProviderSecret(db, projectId, providerId);
+  const res = db
+    .prepare('DELETE FROM custom_providers WHERE projectId = ? AND id = ?')
+    .run(projectId, providerId);
+  return Number(res.changes) > 0;
+}
+
 export function listConfiguredProviders(
   db: DatabaseSync,
   projectId: string,
 ): { providerId: ModelProviderId; updatedAt: string }[] {
-  const rows = db
+  const secretRows = db
     .prepare('SELECT providerId, updatedAt FROM provider_secrets WHERE projectId = ?')
     .all(projectId) as { providerId: string; updatedAt: string }[];
 
-  return rows.filter((r): r is { providerId: ModelProviderId; updatedAt: string } =>
-    PROVIDER_ORDER.includes(r.providerId as ModelProviderId),
-  );
+  const customRows = db
+    .prepare('SELECT id, requiresApiKey, updatedAt FROM custom_providers WHERE projectId = ?')
+    .all(projectId) as { id: string; requiresApiKey: number; updatedAt: string }[];
+
+  const customIds = new Set(customRows.map((c) => c.id));
+  const byId = new Map<string, string>();
+
+  for (const row of secretRows) {
+    if (isBuiltInProvider(row.providerId) || customIds.has(row.providerId)) {
+      byId.set(row.providerId, row.updatedAt);
+    }
+  }
+
+  for (const custom of customRows) {
+    if (custom.requiresApiKey === 0 && !byId.has(custom.id)) {
+      byId.set(custom.id, custom.updatedAt);
+    }
+  }
+
+  return [...byId.entries()].map(([providerId, updatedAt]) => ({ providerId, updatedAt }));
 }
 
 export interface ServerProviderGatewayView {
   activeProvider: ModelProviderId;
   configuredProviders: ModelProviderId[];
-  modelsByProvider: Record<ModelProviderId, ProviderModelOption[]>;
+  customProviders: CustomProviderConfig[];
+  modelsByProvider: Record<string, ProviderModelOption[]>;
   agentModels: Record<string, string>;
   liveConnected: boolean;
 }
 
-function defaultModelsByProvider(): Record<ModelProviderId, ProviderModelOption[]> {
+function defaultModelsByProvider(): Record<string, ProviderModelOption[]> {
   return {
     anthropic: [...PROVIDER_MODELS.anthropic],
     openai: [...PROVIDER_MODELS.openai],
@@ -152,8 +307,10 @@ export function getProviderGatewayView(
   db: DatabaseSync,
   projectId: string,
 ): ServerProviderGatewayView {
+  const customProviders = listCustomProviders(db, projectId);
   const configured = listConfiguredProviders(db, projectId);
   const configuredProviders = configured.map((c) => c.providerId);
+  const validProviders = new Set<string>([...PROVIDER_ORDER, ...customProviders.map((c) => c.id)]);
 
   const row = db
     .prepare('SELECT activeProvider, modelsByProviderJson, agentModelsJson FROM provider_gateway WHERE projectId = ?')
@@ -162,20 +319,26 @@ export function getProviderGatewayView(
     | undefined;
 
   const modelsByProvider = defaultModelsByProvider();
+  for (const custom of customProviders) {
+    modelsByProvider[custom.id] = buildCustomProviderModels(custom.id, custom.apiFormat, ['default-model']);
+  }
+
   let activeProvider: ModelProviderId = configuredProviders[0] ?? 'anthropic';
   let agentModels: Record<string, string> = {};
 
   if (row) {
-    if (PROVIDER_ORDER.includes(row.activeProvider as ModelProviderId)) {
-      activeProvider = row.activeProvider as ModelProviderId;
+    if (validProviders.has(row.activeProvider)) {
+      activeProvider = row.activeProvider;
     }
     try {
-      const parsedModels = JSON.parse(row.modelsByProviderJson) as Partial<
-        Record<ModelProviderId, ProviderModelOption[]>
+      const parsedModels = JSON.parse(row.modelsByProviderJson) as Record<
+        string,
+        ProviderModelOption[]
       >;
-      for (const id of PROVIDER_ORDER) {
-        if (Array.isArray(parsedModels[id]) && parsedModels[id]!.length > 0) {
-          modelsByProvider[id] = parsedModels[id]!;
+      for (const id of validProviders) {
+        const list = parsedModels[id];
+        if (Array.isArray(list) && list.length > 0) {
+          modelsByProvider[id] = list;
         }
       }
     } catch {
@@ -194,6 +357,7 @@ export function getProviderGatewayView(
   return {
     activeProvider,
     configuredProviders,
+    customProviders,
     modelsByProvider,
     agentModels,
     liveConnected: configuredProviders.includes(activeProvider),
@@ -206,44 +370,49 @@ export function saveProviderGateway(
   patch: {
     activeProvider?: ModelProviderId;
     providerModels?: { provider: ModelProviderId; models: ProviderModelOption[] };
+    removeProvider?: ModelProviderId;
     agentModels?: Record<string, string>;
     replaceAgentModels?: boolean;
   },
 ): ServerProviderGatewayView {
   const current = getProviderGatewayView(db, projectId);
-  const nextActive = patch.activeProvider ?? current.activeProvider;
-  const nextModelsByProvider: Record<ModelProviderId, ProviderModelOption[]> = {
-    anthropic: [...current.modelsByProvider.anthropic],
-    openai: [...current.modelsByProvider.openai],
-    google: [...current.modelsByProvider.google],
-  };
+  const nextModelsByProvider: Record<string, ProviderModelOption[]> = {};
+  for (const [key, list] of Object.entries(current.modelsByProvider)) {
+    if (patch.removeProvider && key === patch.removeProvider) continue;
+    nextModelsByProvider[key] = [...list];
+  }
 
   if (patch.providerModels && patch.providerModels.models.length > 0) {
     nextModelsByProvider[patch.providerModels.provider] = patch.providerModels.models;
+  }
+
+  let nextActive: ModelProviderId = patch.activeProvider ?? current.activeProvider;
+  if (patch.removeProvider && nextActive === patch.removeProvider) {
+    const remainingConfigured = current.configuredProviders.filter(
+      (id) => id !== patch.removeProvider,
+    );
+    nextActive = remainingConfigured[0] ?? 'anthropic';
   }
 
   let nextAgentModels: Record<string, string> = patch.replaceAgentModels
     ? { ...(patch.agentModels ?? {}) }
     : { ...current.agentModels, ...(patch.agentModels ?? {}) };
 
-  // Ensure every known agent has a valid binding for the active provider when switching
-  const activeLineup = nextModelsByProvider[nextActive];
-  if (patch.activeProvider && activeLineup.length > 0) {
-    const defaultAgents = [
-      'architect-prime',
-      'codecraft',
-      'gatekeeper',
-      'secops-vanguard',
-      'docuforge',
-      'sentrywatch',
-    ];
+  const activeLineup = nextModelsByProvider[nextActive] ?? [];
+  const shouldRebindAgents =
+    Boolean(patch.activeProvider) ||
+    Boolean(patch.replaceAgentModels) ||
+    (Boolean(patch.removeProvider) && current.activeProvider === patch.removeProvider) ||
+    (patch.providerModels?.provider === nextActive);
+
+  if (shouldRebindAgents && activeLineup.length > 0) {
     const resolved: Record<string, string> = {};
-    for (const agentId of defaultAgents) {
+    for (const agentId of KNOWN_AGENT_IDS) {
       const existing = nextAgentModels[agentId];
-      if (existing && activeLineup.some((m) => m.id === existing)) {
+      if (!patch.replaceAgentModels && existing && activeLineup.some((m) => m.id === existing)) {
         resolved[agentId] = existing;
       } else {
-        const tier = defaultModelForAgent(agentId, nextActive).tier;
+        const tier = defaultModelForAgent(agentId, nextActive, activeLineup).tier;
         const match = activeLineup.find((m) => m.tier === tier) ?? activeLineup[0]!;
         resolved[agentId] = match.id;
       }

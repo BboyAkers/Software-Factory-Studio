@@ -6,11 +6,14 @@ import {
   ApproveRequestSchema,
   AttributionBySchema,
   ConnectRequestSchema,
+  CreateCustomProviderRequestSchema,
   CreateVersionRequestSchema,
   CreateWorkpackRequestSchema,
   GateIdSchema,
   LogLevelSchema,
   ModelProviderIdSchema,
+  type CreateCustomProviderRequest,
+  type CustomProviderConfig,
   type Me,
   type PipelineToggle,
   PreviewRequestSchema,
@@ -19,17 +22,21 @@ import {
   SteerRequestSchema,
   SuggestRequestSchema,
   UpdateBudgetRequestSchema,
+  UpdateCustomProviderRequestSchema,
   UpdatePoliciesRequestSchema,
   UpdateSlackRequestSchema,
   WorkpackStatusSchema,
   type Priority,
+  type UpdateCustomProviderRequest,
   type Workpack,
 } from '../src/contracts';
 import {
-  PROVIDER_META,
-  PROVIDER_ORDER,
+  API_FORMAT_META,
   defaultModelForAgent,
-  type ModelProviderId,
+  getProviderMeta,
+  isBuiltInProvider,
+  normalizeCustomBaseUrl,
+  slugifyProviderId,
 } from '../src/domain/providerModels';
 import { can, requiredRole, type Capability } from '../src/domain/rbac';
 import {
@@ -99,12 +106,21 @@ import {
 import { ApiProblem, checkIfMatch, conflict, forbiddenFor, invalid, parseAuth, parseMockToken, requireCapability } from '../src/mocks/http';
 import { getIdempotency, saveIdempotency, saveProject } from './db/sync';
 import { compileRoute, handleCors, readRequestBody, sendJson, sendProblem, type CompiledRoute, type ServerRouteOptions } from './http';
-import { invokeLiveModel, verifyAndFetchProviderModels } from './llm/client';
 import {
+  invokeLiveModel,
+  verifyAndFetchCustomProviderModels,
+  verifyAndFetchProviderModels,
+} from './llm/client';
+import {
+  deleteCustomProvider,
+  getCustomProvider,
   getProviderGatewayView,
   getProviderSecret,
+  listCustomProviders,
   saveProviderGateway,
   saveProviderSecret,
+  upsertCustomProvider,
+  type ServerProviderGatewayView,
 } from './llm/vault';
 
 const emailFor = (name: string): string => `${name.toLowerCase().replace(/[^a-z0-9]+/g, '.').replace(/^\.|\.$/g, '') || 'user'}@example.dev`;
@@ -207,6 +223,22 @@ function activeRunOf(ps: ProjectState, runId: string) {
   const run = runById(ps, runId);
   if (run.endedAt) throw conflict('run_not_active', `Run ${runId} has ended, so its files can no longer be locked.`);
   return run;
+}
+
+function syncAgentsWithGateway(ps: ProjectState, gateway: ServerProviderGatewayView): void {
+  const lineup = gateway.modelsByProvider[gateway.activeProvider] ?? [];
+  if (lineup.length === 0) return;
+  for (const agent of ps.agents) {
+    const boundId = gateway.agentModels[agent.id];
+    const option = lineup.find((m) => m.id === boundId) ?? lineup[0];
+    if (option) {
+      const active = activeVersionOf(agent);
+      active.config.model.primary = option.catalogModelId;
+      active.config.model.fallbacks = active.config.model.fallbacks.filter(
+        (f) => f !== option.catalogModelId,
+      );
+    }
+  }
 }
 
 export function buildRouteRegistry(): ServerRouteOptions[] {
@@ -740,14 +772,17 @@ export function buildRouteRegistry(): ServerRouteOptions[] {
 
         const gateway = getProviderGatewayView(db, ps.project.id);
         const activeProvider = gateway.activeProvider;
+        const customProvider = getCustomProvider(db, ps.project.id, activeProvider);
+        const providerMeta = getProviderMeta(activeProvider, gateway.customProviders);
         const apiKey = getProviderSecret(db, ps.project.id, activeProvider);
+        const canCallLive = Boolean(apiKey) || Boolean(customProvider && !customProvider.requiresApiKey);
 
-        // If no live API key is saved for the active provider, fall back to simulated intake cycle
-        if (!apiKey) {
+        // If no live credentials are saved for the active provider, fall back to simulated intake cycle
+        if (!canCallLive) {
           if (!agent.canRunNow) {
             throw conflict(
               'provider_key_required',
-              `Save a ${PROVIDER_META[activeProvider].name} API key in Settings to run ${agent.name} live.`,
+              `Save a ${providerMeta.name} API key in Settings to run ${agent.name} live.`,
             );
           }
           const sim = runAgentCycle(ps, agent, actor);
@@ -755,12 +790,19 @@ export function buildRouteRegistry(): ServerRouteOptions[] {
         }
 
         // Resolve exact pinned live model for this agent
-        const lineup = gateway.modelsByProvider[activeProvider];
+        const lineup = gateway.modelsByProvider[activeProvider] ?? [];
         const requestedOptionId = reqBody.model ?? gateway.agentModels[agent.id];
         const boundOption =
           lineup.find((m) => m.id === requestedOptionId || m.pinnedModel === requestedOptionId) ??
-          lineup.find((m) => m.tier === defaultModelForAgent(agent.id, activeProvider).tier) ??
-          lineup[0]!;
+          lineup.find((m) => m.tier === defaultModelForAgent(agent.id, activeProvider, lineup).tier) ??
+          lineup[0];
+
+        if (!boundOption) {
+          throw conflict(
+            'provider_models_missing',
+            `No models are configured for ${providerMeta.name}. Add at least one model in Settings.`,
+          );
+        }
 
         const activeVersion = activeVersionOf(agent);
         const openWorkpacks = ps.workpacks.filter(
@@ -783,6 +825,8 @@ export function buildRouteRegistry(): ServerRouteOptions[] {
           const liveResult = await invokeLiveModel({
             provider: activeProvider,
             apiKey,
+            apiFormat: customProvider?.apiFormat,
+            baseUrl: customProvider?.baseUrl,
             model: boundOption.pinnedModel,
             systemPrompt: activeVersion.config.systemPrompt,
             userPrompt: reqBody.prompt?.trim() || defaultUserPrompt,
@@ -862,23 +906,229 @@ export function buildRouteRegistry(): ServerRouteOptions[] {
         agentModels: z.record(z.string(), z.string()).optional(),
       }),
       handler: ({ ps, body, db }) => {
+        if (body.activeProvider && !isBuiltInProvider(body.activeProvider)) {
+          const custom = getCustomProvider(db, ps.project.id, body.activeProvider);
+          if (!custom) {
+            throw invalid([
+              { path: 'activeProvider', message: `Unknown model provider "${body.activeProvider}".`, code: 'not_found' },
+            ]);
+          }
+        }
         const updated = saveProviderGateway(db, ps.project.id, {
           ...(body.activeProvider ? { activeProvider: body.activeProvider } : {}),
           ...(body.agentModels ? { agentModels: body.agentModels } : {}),
         });
-        const lineup = updated.modelsByProvider[updated.activeProvider];
-        for (const agent of ps.agents) {
-          const boundId = updated.agentModels[agent.id];
-          const option = lineup.find((m) => m.id === boundId);
-          if (option) {
-            const active = activeVersionOf(agent);
-            active.config.model.primary = option.catalogModelId;
-            active.config.model.fallbacks = active.config.model.fallbacks.filter(
-              (f) => f !== option.catalogModelId,
-            );
-          }
-        }
+        syncAgentsWithGateway(ps, updated);
         return updated;
+      },
+    },
+    {
+      method: 'POST',
+      pattern: '/providers/custom',
+      capability: 'integration.manage',
+      body: CreateCustomProviderRequestSchema,
+      status: 201,
+      handler: async ({ ps, actor, body, db }) => {
+        const reqBody = body as CreateCustomProviderRequest;
+        const existingIds = [
+          ...ps.integrations.map((i) => i.id),
+          ...listCustomProviders(db, ps.project.id).map((c) => c.id),
+        ];
+        const id = slugifyProviderId(reqBody.name, existingIds);
+        const normalizedUrl = normalizeCustomBaseUrl(reqBody.baseUrl);
+        const rawKey = reqBody.apiKey?.trim() ?? '';
+
+        const verification = await verifyAndFetchCustomProviderModels({
+          id,
+          name: reqBody.name,
+          apiFormat: reqBody.apiFormat,
+          baseUrl: normalizedUrl,
+          apiKey: rawKey || undefined,
+          manualModels: reqBody.models,
+        });
+
+        if (!verification.ok) {
+          throw invalid(
+            [{ path: 'baseUrl', message: verification.message, code: 'provider_auth_failed' }],
+            verification.message,
+          );
+        }
+
+        if (rawKey) {
+          saveProviderSecret(db, ps.project.id, id, rawKey);
+        }
+
+        const now = nowIso(ps.store);
+        const config: CustomProviderConfig = {
+          id,
+          name: reqBody.name,
+          apiFormat: reqBody.apiFormat,
+          baseUrl: normalizedUrl,
+          modelLabel:
+            verification.models.length > 0
+              ? verification.models
+                  .slice(0, 2)
+                  .map((m) => m.shortLabel)
+                  .join(' & ')
+              : API_FORMAT_META[reqBody.apiFormat].shortLabel,
+          requiresApiKey: rawKey.length > 0,
+          createdAt: now,
+        };
+        const savedProvider = upsertCustomProvider(db, ps.project.id, config);
+
+        const gateway = saveProviderGateway(db, ps.project.id, {
+          activeProvider: id,
+          providerModels: { provider: id, models: verification.models },
+          replaceAgentModels: true,
+        });
+        syncAgentsWithGateway(ps, gateway);
+
+        const integration = {
+          id,
+          name: savedProvider.name,
+          category: 'Model provider' as const,
+          status: 'connected' as const,
+          enabled: true,
+          details: `${savedProvider.baseUrl} · ${verification.models.map((m) => m.shortLabel).join(', ')}`,
+          lastVerifiedAt: now,
+          webhookUrl: null,
+        };
+        ps.integrations.push(integration);
+        emit(ps, {
+          type: 'integration.updated',
+          integrationId: integration.id,
+          enabled: integration.enabled,
+          status: integration.status,
+        });
+        recordAudit(ps, actor, 'integration.custom_provider_added', {
+          integrationId: id,
+          name: savedProvider.name,
+          apiFormat: savedProvider.apiFormat,
+          baseUrl: savedProvider.baseUrl,
+          modelsCount: verification.models.length,
+        });
+
+        return { provider: savedProvider, gateway };
+      },
+    },
+    {
+      method: 'PATCH',
+      pattern: '/providers/custom/:id',
+      capability: 'integration.manage',
+      body: UpdateCustomProviderRequestSchema,
+      handler: async ({ ps, actor, params, body, db }) => {
+        const reqBody = body as UpdateCustomProviderRequest;
+        const id = params.id ?? '';
+        const existing = getCustomProvider(db, ps.project.id, id);
+        if (!existing) {
+          throw new ApiProblem(404, 'not_found', `Custom provider "${id}" was not found.`);
+        }
+
+        const nextName = reqBody.name ?? existing.name;
+        const nextFormat = reqBody.apiFormat ?? existing.apiFormat;
+        const nextBaseUrl = reqBody.baseUrl ? normalizeCustomBaseUrl(reqBody.baseUrl) : existing.baseUrl;
+        const incomingKey = reqBody.apiKey?.trim();
+        const storedKey = getProviderSecret(db, ps.project.id, id);
+        const effectiveKey = incomingKey !== undefined && incomingKey.length > 0 ? incomingKey : storedKey;
+
+        const currentGateway = getProviderGatewayView(db, ps.project.id);
+        const existingModelIds = (currentGateway.modelsByProvider[id] ?? []).map((m) => m.pinnedModel);
+        const manualModels = reqBody.models !== undefined ? reqBody.models : existingModelIds;
+
+        const verification = await verifyAndFetchCustomProviderModels({
+          id,
+          name: nextName,
+          apiFormat: nextFormat,
+          baseUrl: nextBaseUrl,
+          apiKey: effectiveKey,
+          manualModels,
+        });
+
+        if (!verification.ok) {
+          throw invalid(
+            [{ path: 'baseUrl', message: verification.message, code: 'provider_auth_failed' }],
+            verification.message,
+          );
+        }
+
+        if (incomingKey && incomingKey.length > 0) {
+          saveProviderSecret(db, ps.project.id, id, incomingKey);
+        }
+
+        const savedProvider = upsertCustomProvider(db, ps.project.id, {
+          ...existing,
+          name: nextName,
+          apiFormat: nextFormat,
+          baseUrl: nextBaseUrl,
+          modelLabel:
+            verification.models.length > 0
+              ? verification.models
+                  .slice(0, 2)
+                  .map((m) => m.shortLabel)
+                  .join(' & ')
+              : API_FORMAT_META[nextFormat].shortLabel,
+          requiresApiKey: Boolean(effectiveKey),
+        });
+
+        const gateway = saveProviderGateway(db, ps.project.id, {
+          providerModels: { provider: id, models: verification.models },
+        });
+        syncAgentsWithGateway(ps, gateway);
+
+        const now = nowIso(ps.store);
+        const integration = ps.integrations.find((i) => i.id === id);
+        if (integration) {
+          integration.name = savedProvider.name;
+          integration.status = 'connected';
+          integration.enabled = true;
+          integration.lastVerifiedAt = now;
+          integration.details = `${savedProvider.baseUrl} · ${verification.models.map((m) => m.shortLabel).join(', ')}`;
+          emit(ps, {
+            type: 'integration.updated',
+            integrationId: integration.id,
+            enabled: integration.enabled,
+            status: integration.status,
+          });
+        }
+
+        recordAudit(ps, actor, 'integration.custom_provider_updated', {
+          integrationId: id,
+          name: savedProvider.name,
+          apiFormat: savedProvider.apiFormat,
+          baseUrl: savedProvider.baseUrl,
+          modelsCount: verification.models.length,
+        });
+
+        return { provider: savedProvider, gateway };
+      },
+    },
+    {
+      method: 'DELETE',
+      pattern: '/providers/custom/:id',
+      capability: 'integration.manage',
+      handler: ({ ps, actor, params, db }) => {
+        const id = params.id ?? '';
+        if (isBuiltInProvider(id)) {
+          throw invalid([
+            { path: 'id', message: `Built-in provider "${id}" cannot be deleted.`, code: 'cannot_delete_builtin' },
+          ]);
+        }
+        const existing = getCustomProvider(db, ps.project.id, id);
+        if (!existing) {
+          throw new ApiProblem(404, 'not_found', `Custom provider "${id}" was not found.`);
+        }
+
+        deleteCustomProvider(db, ps.project.id, id);
+        ps.integrations = ps.integrations.filter((i) => i.id !== id);
+        const gateway = saveProviderGateway(db, ps.project.id, { removeProvider: id });
+        syncAgentsWithGateway(ps, gateway);
+
+        recordAudit(ps, actor, 'integration.custom_provider_removed', {
+          integrationId: id,
+          name: existing.name,
+        });
+
+        return gateway;
       },
     },
     {
@@ -894,8 +1144,8 @@ export function buildRouteRegistry(): ServerRouteOptions[] {
       capability: 'integration.manage',
       handler: async ({ ps, actor, params, db }) => {
         const id = params.id ?? '';
-        if (PROVIDER_ORDER.includes(id as ModelProviderId)) {
-          const providerId = id as ModelProviderId;
+        if (isBuiltInProvider(id)) {
+          const providerId = id;
           const integration = integrationById(ps, providerId);
           const apiKey = getProviderSecret(db, ps.project.id, providerId);
           if (!apiKey) {
@@ -928,6 +1178,51 @@ export function buildRouteRegistry(): ServerRouteOptions[] {
             message: verification.message,
           };
         }
+
+        const customProvider = getCustomProvider(db, ps.project.id, id);
+        if (customProvider) {
+          const integration = integrationById(ps, id);
+          const apiKey = getProviderSecret(db, ps.project.id, id);
+          if (customProvider.requiresApiKey && !apiKey) {
+            return {
+              ok: false,
+              latencyMs: 0,
+              message: `No API key stored for ${customProvider.name} yet. Enter a key and click Save key.`,
+            };
+          }
+          const currentGateway = getProviderGatewayView(db, ps.project.id);
+          const existingModelIds = (currentGateway.modelsByProvider[id] ?? []).map((m) => m.pinnedModel);
+          const verification = await verifyAndFetchCustomProviderModels({
+            id,
+            name: customProvider.name,
+            apiFormat: customProvider.apiFormat,
+            baseUrl: customProvider.baseUrl,
+            apiKey,
+            manualModels: existingModelIds,
+          });
+          if (verification.ok) {
+            integration.status = 'connected';
+            integration.enabled = true;
+            integration.lastVerifiedAt = nowIso(ps.store);
+            integration.details = `${customProvider.baseUrl} · ${verification.models.map((m) => m.shortLabel).join(', ')}`;
+            saveProviderGateway(db, ps.project.id, {
+              providerModels: { provider: id, models: verification.models },
+            });
+            emit(ps, {
+              type: 'integration.updated',
+              integrationId: integration.id,
+              enabled: integration.enabled,
+              status: integration.status,
+            });
+          }
+          recordAudit(ps, actor, 'integration.tested', { integrationId: id, ok: verification.ok, live: true });
+          return {
+            ok: verification.ok,
+            latencyMs: verification.latencyMs,
+            message: verification.message,
+          };
+        }
+
         return testIntegration(ps, id, actor);
       },
     },
@@ -939,13 +1234,49 @@ export function buildRouteRegistry(): ServerRouteOptions[] {
       handler: async ({ ps, actor, params, body, db }) => {
         const id = params.id ?? '';
         const integration = integrationById(ps, id);
-        if (!PROVIDER_ORDER.includes(id as ModelProviderId)) {
-          throw invalid([{ path: 'id', message: `${integration.name} does not take a model-provider key.`, code: 'not_a_provider' }]);
-        }
-        const providerId = id as ModelProviderId;
 
-        // Verify the API key live against the provider and fetch its available models
-        const verification = await verifyAndFetchProviderModels(providerId, body.value);
+        if (isBuiltInProvider(id)) {
+          const providerId = id;
+          const verification = await verifyAndFetchProviderModels(providerId, body.value);
+          if (!verification.ok) {
+            throw invalid(
+              [{ path: 'value', message: verification.message, code: 'provider_auth_failed' }],
+              verification.message,
+            );
+          }
+
+          saveProviderSecret(db, ps.project.id, providerId, body.value);
+          const updated = saveProviderGateway(db, ps.project.id, {
+            activeProvider: providerId,
+            providerModels: { provider: providerId, models: verification.models },
+            replaceAgentModels: true,
+          });
+          syncAgentsWithGateway(ps, updated);
+
+          integration.status = 'connected';
+          integration.enabled = true;
+          integration.details = `${verification.models.map((m) => m.shortLabel).join(', ')} · verified API key stored server-side`;
+          rotateProviderKey(ps, providerId, actor);
+          return;
+        }
+
+        const customProvider = getCustomProvider(db, ps.project.id, id);
+        if (!customProvider) {
+          throw invalid([
+            { path: 'id', message: `${integration.name} does not take a model-provider key.`, code: 'not_a_provider' },
+          ]);
+        }
+
+        const currentGateway = getProviderGatewayView(db, ps.project.id);
+        const existingModelIds = (currentGateway.modelsByProvider[id] ?? []).map((m) => m.pinnedModel);
+        const verification = await verifyAndFetchCustomProviderModels({
+          id,
+          name: customProvider.name,
+          apiFormat: customProvider.apiFormat,
+          baseUrl: customProvider.baseUrl,
+          apiKey: body.value,
+          manualModels: existingModelIds,
+        });
         if (!verification.ok) {
           throw invalid(
             [{ path: 'value', message: verification.message, code: 'provider_auth_failed' }],
@@ -953,20 +1284,23 @@ export function buildRouteRegistry(): ServerRouteOptions[] {
           );
         }
 
-        // Encrypt & persist the API key server-side in SQLite (never returned to browser)
-        saveProviderSecret(db, ps.project.id, providerId, body.value);
+        saveProviderSecret(db, ps.project.id, id, body.value);
+        upsertCustomProvider(db, ps.project.id, {
+          ...customProvider,
+          requiresApiKey: true,
+        });
 
-        // Save live fetched models & switch active fleet provider
-        saveProviderGateway(db, ps.project.id, {
-          activeProvider: providerId,
-          providerModels: { provider: providerId, models: verification.models },
+        const updated = saveProviderGateway(db, ps.project.id, {
+          activeProvider: id,
+          providerModels: { provider: id, models: verification.models },
           replaceAgentModels: true,
         });
+        syncAgentsWithGateway(ps, updated);
 
         integration.status = 'connected';
         integration.enabled = true;
-        integration.details = `${verification.models.map((m) => m.shortLabel).join(', ')} · verified API key stored server-side`;
-        rotateProviderKey(ps, providerId, actor);
+        integration.details = `${customProvider.baseUrl} · ${verification.models.map((m) => m.shortLabel).join(', ')}`;
+        rotateProviderKey(ps, id, actor);
       },
     },
     {

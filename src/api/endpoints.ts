@@ -11,6 +11,7 @@ import {
   BudgetSchema,
   ConnectivityResultSchema,
   ContractSchema,
+  CustomProviderMutationResponseSchema,
   DispatchResponseSchema,
   EpicDetailSchema,
   EpicSchema,
@@ -59,11 +60,13 @@ import {
   type AgentConfig,
   type AttributionBy,
   type ConnectRequest,
+  type CreateCustomProviderRequest,
   type CreateWorkpackRequest,
   type HintKind,
   type OverviewWindow,
   type PutVaultKeyRequest,
   type SearchScope,
+  type UpdateCustomProviderRequest,
   type UpdatePoliciesRequest,
   type UpdateSlackRequest,
   type Workpack,
@@ -262,8 +265,14 @@ export const write = {
   },
 
   providerGateway: {
-    update: (body: { activeProvider?: 'anthropic' | 'openai' | 'google'; agentModels?: Record<string, string> }) =>
+    update: (body: { activeProvider?: string; agentModels?: Record<string, string> }) =>
       call({ method: 'PUT', path: '/providers/gateway', body, schema: ProviderGatewayViewSchema }),
+    createCustom: (body: CreateCustomProviderRequest) =>
+      call({ method: 'POST', path: '/providers/custom', body, schema: CustomProviderMutationResponseSchema }),
+    updateCustom: (id: string, body: UpdateCustomProviderRequest) =>
+      call({ method: 'PATCH', path: `/providers/custom/${id}`, body, schema: CustomProviderMutationResponseSchema }),
+    deleteCustom: (id: string) =>
+      call({ method: 'DELETE', path: `/providers/custom/${id}`, schema: ProviderGatewayViewSchema }),
   },
 
   integration: {

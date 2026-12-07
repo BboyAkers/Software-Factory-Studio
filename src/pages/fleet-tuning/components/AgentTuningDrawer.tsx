@@ -2,10 +2,10 @@ import { useState, useEffect } from 'react';
 import { Button, Drawer, Icon } from '../../../components/ui';
 import type { Agent, AgentConfig, ReasoningEffort } from '../../../contracts';
 import {
-  PROVIDER_META,
-  PROVIDER_MODELS,
   defaultModelForAgent,
   findProviderModelOption,
+  getModelsForProvider,
+  getProviderMeta,
   type ModelProviderId,
   type ProviderModelOption,
 } from '../../../domain/providerModels';
@@ -14,6 +14,7 @@ interface AgentTuningDrawerProps {
   agent: Agent | null;
   open: boolean;
   activeProvider?: ModelProviderId;
+  providerName?: string;
   availableModels?: readonly ProviderModelOption[];
   selectedModelOptionId?: string;
   onClose: () => void;
@@ -34,7 +35,8 @@ export function AgentTuningDrawer({
   agent,
   open,
   activeProvider = 'anthropic',
-  availableModels = PROVIDER_MODELS[activeProvider],
+  providerName,
+  availableModels,
   selectedModelOptionId,
   onClose,
   onSaveConfig,
@@ -42,6 +44,10 @@ export function AgentTuningDrawer({
   canTuneAllowed,
   isOffline,
 }: AgentTuningDrawerProps) {
+  const models =
+    availableModels && availableModels.length > 0
+      ? availableModels
+      : getModelsForProvider(activeProvider);
   const [promptText, setPromptText] = useState('');
   const [primaryModelId, setPrimaryModelId] = useState<string>('anthropic/claude-sonnet');
   const [reasoningEffort, setReasoningEffort] = useState<ReasoningEffort>('High');
@@ -53,20 +59,20 @@ export function AgentTuningDrawer({
       setPromptText(agent.config.systemPrompt);
       const initialModel =
         selectedModelOptionId ??
-        defaultModelForAgent(agent.id, activeProvider).id;
+        defaultModelForAgent(agent.id, activeProvider, models).id;
       setPrimaryModelId(initialModel);
       setReasoningEffort(agent.config.model.reasoningEffort);
       setTemperature(agent.config.model.temperature);
       setSaveNote('');
     }
-  }, [agent, activeProvider, selectedModelOptionId]);
+  }, [agent, activeProvider, selectedModelOptionId, models]);
 
   if (!agent) return null;
 
-  const providerMeta = PROVIDER_META[activeProvider];
+  const resolvedProviderName = providerName ?? getProviderMeta(activeProvider).name;
 
   const handleSave = async () => {
-    const modelOption = findProviderModelOption(activeProvider, primaryModelId, agent.id);
+    const modelOption = findProviderModelOption(activeProvider, primaryModelId, agent.id, models);
     const fallbacks = agent.config.model.fallbacks.filter(
       (f) => f !== modelOption.catalogModelId,
     );
@@ -110,7 +116,7 @@ export function AgentTuningDrawer({
       }
       description={
         <span>
-          {agent.role} · Active Version <code className="font-mono text-white">v{agent.activeVersion}</code> · Provider <code className="font-mono text-fluent-success">{providerMeta.name}</code>
+          {agent.role} · Active Version <code className="font-mono text-white">v{agent.activeVersion}</code> · Provider <code className="font-mono text-fluent-success">{resolvedProviderName}</code>
         </span>
       }
       footer={
@@ -159,7 +165,7 @@ export function AgentTuningDrawer({
         <div className="grid grid-cols-1 gap-4 sm:grid-cols-3 rounded-lg border border-fluent-border bg-white/[0.02] p-4">
           <div>
             <label className="block text-[12px] font-medium text-white mb-1.5">
-              {providerMeta.name} Model
+              {resolvedProviderName} Model
             </label>
             <select
               value={primaryModelId}
@@ -167,7 +173,7 @@ export function AgentTuningDrawer({
               disabled={!canTuneAllowed || isOffline}
               className="focus-ring w-full rounded-md border border-fluent-border bg-black/40 px-2.5 py-1.5 font-mono text-[12px] text-white"
             >
-              {availableModels.map((m) => (
+              {models.map((m) => (
                 <option key={m.id} value={m.id}>
                   {m.displayName} ({m.pinnedModel})
                 </option>
