@@ -12,6 +12,7 @@ import {
   versionOf,
   versionPage,
 } from '../backend/agents';
+import { recordMockAgentRunWorkflow } from '../backend/workflows';
 import type { Router } from '../http';
 
 export function fleetHandlers(r: Router): HttpHandler[] {
@@ -32,7 +33,12 @@ export function fleetHandlers(r: Router): HttpHandler[] {
       activateVersion(ps, agentById(ps, params.id ?? ''), body.version, actor),
     ),
 
-    r.post('/agents/:id/run', { capability: 'agent.run' }, ({ ps, actor, params }) => runAgentCycle(ps, agentById(ps, params.id ?? ''), actor)),
+    r.post('/agents/:id/run', { capability: 'agent.run' }, ({ ps, actor, params }) => {
+      const agent = agentById(ps, params.id ?? '');
+      const result = runAgentCycle(ps, agent, actor);
+      recordMockAgentRunWorkflow(ps, agent.id, result);
+      return result;
+    }),
 
     r.get('/fleet/stats', ({ ps }) => fleetStats(ps)),
 

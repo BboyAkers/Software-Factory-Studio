@@ -2,6 +2,7 @@ import { useState } from 'react';
 import {
   useWorkpack,
   useWorkpackRuns,
+  useWorkflows,
   useContracts,
   useGates,
   useAudit,
@@ -13,6 +14,7 @@ import {
   useForkWorkpack,
   usePromoteWorkpack,
   useHoldForReview,
+  useRunWorkpackWorkflow,
 } from '../../../api/mutations';
 import { useCan } from '../../../app/session';
 import { useNow } from '../../../app/useNow';
@@ -89,6 +91,7 @@ export function TaskDrawer({ wpId, open, onClose, onSelectEpic }: TaskDrawerProp
 
   const wpQuery = useWorkpack(open ? wpId : null);
   const runsQuery = useWorkpackRuns(open ? wpId : null);
+  const workflowsQuery = useWorkflows(open && wpId ? { workpackId: wpId, limit: 10 } : { limit: 1 });
   const contractsQuery = useContracts(open ? wpId : null);
   const gatesQuery = useGates(open ? wpId : null);
   const auditQuery = useAudit(open && wpId ? { workpack: wpId } : {});
@@ -99,8 +102,10 @@ export function TaskDrawer({ wpId, open, onClose, onSelectEpic }: TaskDrawerProp
   const forkMutation = useForkWorkpack();
   const promoteMutation = usePromoteWorkpack();
   const holdForReviewMutation = useHoldForReview();
+  const runWorkflowMutation = useRunWorkpackWorkflow();
 
   const pauseCan = useCan('workpack.pause');
+  const runCan = useCan('agent.run');
   const cancelCan = useCan('workpack.cancel');
   const requestChangesCan = useCan('workpack.requestChanges');
   const promoteCan = useCan('workpack.promote');
@@ -170,6 +175,20 @@ export function TaskDrawer({ wpId, open, onClose, onSelectEpic }: TaskDrawerProp
           wp && (
             <div className="flex items-center justify-between w-full flex-wrap gap-2">
               <div className="flex items-center gap-1.5 flex-wrap">
+                {/* Launch DBOS Workflow for queued workpacks */}
+                {wp.status === 'queued' && (
+                  <Button
+                    variant="primary"
+                    icon="play_arrow"
+                    onClick={() => runWorkflowMutation.mutate(wp.id)}
+                    loading={runWorkflowMutation.isPending}
+                    disabled={!runCan.allowed || runWorkflowMutation.isPending}
+                    title={runCan.reason}
+                  >
+                    Run with DBOS
+                  </Button>
+                )}
+
                 {/* Pause / Resume */}
                 {getAction('pause')?.enabled && (
                   <Button
@@ -438,7 +457,52 @@ export function TaskDrawer({ wpId, open, onClose, onSelectEpic }: TaskDrawerProp
 
             {/* TAB 2: RUNS */}
             <TabPanel group="task-drawer" id="runs" value={tab}>
-              <div className="flex flex-col gap-3 pt-2 text-[13px]">
+              <div className="flex flex-col gap-4 pt-2 text-[13px]">
+                {/* Linked DBOS Durable Workflows */}
+                {(workflowsQuery.data ?? []).filter((wf) => wf.workpackId === wp.id).length > 0 && (
+                  <div className="space-y-2">
+                    <span className="font-mono text-[11px] font-semibold uppercase tracking-wider text-on-surface-muted">
+                      DBOS Durable Workflows
+                    </span>
+                    {(workflowsQuery.data ?? [])
+                      .filter((wf) => wf.workpackId === wp.id)
+                      .map((wf) => (
+                        <div
+                          key={wf.workflowID}
+                          className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-fluent-border bg-surface-sunken p-3"
+                        >
+                          <div className="min-w-0 flex-1">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span className="font-mono text-[12px] font-bold text-fluent-blue-light">
+                                {wf.workflowID}
+                              </span>
+                              <Badge tone="info" mono>
+                                {wf.status}
+                              </Badge>
+                              <span className="font-mono text-[11px] text-on-surface-muted">
+                                {wf.queueName ?? 'q.workpacks'} · {wf.stepsCount} steps
+                              </span>
+                            </div>
+                            {wf.phase && (
+                              <p className="mt-1 text-[12px] text-on-surface-variant">{wf.phase}</p>
+                            )}
+                          </div>
+                          <Button
+                            variant="secondary"
+                            size="sm"
+                            icon="account_tree"
+                            onClick={() => {
+                              onClose();
+                              void go('mission', { search: { wf: wf.workflowID } });
+                            }}
+                          >
+                            Inspect DBOS steps
+                          </Button>
+                        </div>
+                      ))}
+                  </div>
+                )}
+
                 {runsQuery.isLoading ? (
                   <Spinner />
                 ) : (runsQuery.data ?? []).length === 0 ? (

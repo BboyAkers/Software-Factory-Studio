@@ -9,6 +9,7 @@ import {
   CreateCustomProviderRequestSchema,
   CreateVersionRequestSchema,
   CreateWorkpackRequestSchema,
+  ForkWorkflowRequestSchema,
   GateIdSchema,
   LogLevelSchema,
   ModelProviderIdSchema,
@@ -32,8 +33,6 @@ import {
 } from '../src/contracts';
 import {
   API_FORMAT_META,
-  defaultModelForAgent,
-  getProviderMeta,
   isBuiltInProvider,
   normalizeCustomBaseUrl,
   slugifyProviderId,
@@ -48,7 +47,6 @@ import {
   createVersion,
   fleetStats,
   modelCatalog,
-  runAgentCycle,
   versionOf,
   versionPage,
 } from '../src/mocks/backend/agents';
@@ -56,11 +54,11 @@ import { auditPage, exportAudit, verifyAudit } from '../src/mocks/backend/audit'
 import { attribution, updateBudget } from '../src/mocks/backend/budget';
 import { longHash } from '../src/mocks/backend/codegen';
 import { connectProject, disconnectProject, runPreflight } from '../src/mocks/backend/connect';
-import { dispatchEpic, epicDetail, epicList, intakeList, pipelineStatus, previewEpic, stagesView } from '../src/mocks/backend/epics';
+import { dispatchEpic, epicDetail, epicList, evaluateIssue, intakeList, pipelineStatus, previewEpic, stagesView } from '../src/mocks/backend/epics';
 import { diffView, fileContent, humanSave } from '../src/mocks/backend/files';
 import { healthView, latestBenchmark, overviewMetrics, startBenchmark } from '../src/mocks/backend/overview';
 import { contractsFor, gatesView, promoteWorkpack, releaseView, reproBundle, unlockContract } from '../src/mocks/backend/quality';
-import { budgetView, emit, nowIso, nowMs, pageOf, recordAudit, setAgentStatus } from '../src/mocks/backend/runtime';
+import { budgetView, emit, nowIso, nowMs, pageOf, recordAudit } from '../src/mocks/backend/runtime';
 import { searchProject } from '../src/mocks/backend/search';
 import {
   deleteVaultKey,
@@ -107,10 +105,22 @@ import { ApiProblem, checkIfMatch, conflict, forbiddenFor, invalid, parseAuth, p
 import { getIdempotency, saveIdempotency, saveProject } from './db/sync';
 import { compileRoute, handleCors, readRequestBody, sendJson, sendProblem, type CompiledRoute, type ServerRouteOptions } from './http';
 import {
-  invokeLiveModel,
   verifyAndFetchCustomProviderModels,
   verifyAndFetchProviderModels,
 } from './llm/client';
+import {
+  cancelProjectWorkflow,
+  forkProjectWorkflow,
+  getDbosHealth,
+  getProjectWorkflowDetail,
+  listProjectWorkflows,
+  resumeProjectWorkflow,
+  runAgentWorkflow,
+  signalProjectWorkflows,
+  signalWorkpackWorkflow,
+  startEpicWorkflow,
+  startWorkpackWorkflow,
+} from './dbos/runtime';
 import {
   deleteCustomProvider,
   getCustomProvider,
@@ -324,8 +334,9 @@ export function buildRouteRegistry(): ServerRouteOptions[] {
       method: 'POST',
       pattern: '/pipeline/pause',
       capability: 'pipeline.pause',
-      handler: ({ ps, actor }): PipelineToggle => {
+      handler: async ({ ps, actor }): Promise<PipelineToggle> => {
         const affected = pauseProject(ps, actor);
+        await signalProjectWorkflows(ps.project.id, { type: 'pause', reason: 'manual-global' });
         return { status: pipelineStatus(ps), affected };
       },
     },
@@ -333,10 +344,58 @@ export function buildRouteRegistry(): ServerRouteOptions[] {
       method: 'POST',
       pattern: '/pipeline/resume',
       capability: 'pipeline.pause',
-      handler: ({ ps, actor }): PipelineToggle => {
+      handler: async ({ ps, actor }): Promise<PipelineToggle> => {
         const affected = resumeProject(ps, actor);
+        await signalProjectWorkflows(ps.project.id, { type: 'resume', reason: 'manual-global' });
         return { status: pipelineStatus(ps), affected };
       },
+    },
+
+    // DBOS Durable Workflows & Queues
+    {
+      method: 'GET',
+      pattern: '/workflows/health',
+      handler: ({ ps }) => getDbosHealth(ps.project.id),
+    },
+    {
+      method: 'GET',
+      pattern: '/workflows',
+      handler: ({ ps, query }) =>
+        listProjectWorkflows(ps.project.id, {
+          kind: query.get('kind'),
+          status: query.get('status'),
+          agentId: query.get('agentId'),
+          workpackId: query.get('workpackId'),
+          epicId: query.get('epicId'),
+          queueName: query.get('queueName'),
+          limit: intParam(query, 'limit', 100, 250),
+        }),
+    },
+    {
+      method: 'GET',
+      pattern: '/workflows/:id',
+      handler: ({ ps, params }) => getProjectWorkflowDetail(ps.project.id, params.id ?? ''),
+    },
+    {
+      method: 'POST',
+      pattern: '/workflows/:id/cancel',
+      capability: 'workpack.cancel',
+      handler: ({ ps, actor, params }) => cancelProjectWorkflow(ps.project.id, params.id ?? '', actor),
+    },
+    {
+      method: 'POST',
+      pattern: '/workflows/:id/resume',
+      capability: 'workpack.pause',
+      handler: ({ ps, actor, params }) => resumeProjectWorkflow(ps.project.id, params.id ?? '', actor),
+    },
+    {
+      method: 'POST',
+      pattern: '/workflows/:id/fork',
+      capability: 'workpack.fork',
+      body: ForkWorkflowRequestSchema,
+      status: 201,
+      handler: ({ ps, actor, params, body }) =>
+        forkProjectWorkflow(ps.project.id, params.id ?? '', body.startStep, actor, body.queueName),
     },
 
     // Epics
@@ -359,7 +418,24 @@ export function buildRouteRegistry(): ServerRouteOptions[] {
       capability: 'epic.dispatch',
       body: PreviewRequestSchema,
       status: 202,
-      handler: ({ ps, actor, body }) => dispatchEpic(ps, body.specMarkdown, actor),
+      handler: async ({ ps, actor, body }) => {
+        const res = dispatchEpic(ps, body.specMarkdown, actor);
+        const intake = evaluateIssue(ps, res.issue.number);
+        if (intake?.epicId) {
+          await startEpicWorkflow(ps.project.id, intake.epicId, actor);
+        }
+        return res;
+      },
+    },
+    {
+      method: 'POST',
+      pattern: '/epics/:id/run',
+      capability: 'epic.dispatch',
+      status: 202,
+      handler: async ({ ps, actor, params }) => {
+        const epic = epicById(ps, params.id ?? '');
+        return await startEpicWorkflow(ps.project.id, epic.id, actor);
+      },
     },
     {
       method: 'GET',
@@ -407,11 +483,11 @@ export function buildRouteRegistry(): ServerRouteOptions[] {
       capability: 'workpack.create',
       body: CreateWorkpackRequestSchema,
       status: 201,
-      handler: ({ ps, actor, body }) => {
+      handler: async ({ ps, actor, body }) => {
         const errors = validateCreate(ps, body);
         if (errors.length > 0) throw invalid(errors as any);
         if (body.holdForReview) requireCapability(actor, 'workpack.holdForReview');
-        return createWorkpack(
+        const wp = createWorkpack(
           ps,
           {
             epicId: body.epicId,
@@ -425,6 +501,18 @@ export function buildRouteRegistry(): ServerRouteOptions[] {
           },
           actor,
         );
+        await startWorkpackWorkflow(ps.project.id, wp.id, actor);
+        return wp;
+      },
+    },
+    {
+      method: 'POST',
+      pattern: '/workpacks/:id/run',
+      capability: 'agent.run',
+      status: 202,
+      handler: async ({ ps, actor, params }) => {
+        const wp = workpackById(ps, params.id ?? '');
+        return await startWorkpackWorkflow(ps.project.id, wp.id, actor);
       },
     },
     {
@@ -448,18 +536,24 @@ export function buildRouteRegistry(): ServerRouteOptions[] {
       method: 'PATCH',
       pattern: '/workpacks/:id/status',
       body: StatusRequestSchema,
-      handler: ({ ps, actor, params, req, body }) => {
+      handler: async ({ ps, actor, params, req, body }) => {
         const wp = workpackById(ps, params.id ?? '');
         const mockReq = new Request('http://localhost', { headers: req.headers as any });
         checkIfMatch(mockReq, wp.version, wp.id);
         switch (body.status) {
-          case 'cancelled':
-            return cancelWorkpack(ps, wp, actor);
-          case 'in-progress':
+          case 'cancelled': {
+            const cancelled = cancelWorkpack(ps, wp, actor);
+            await signalWorkpackWorkflow(ps.project.id, wp.id, { type: 'cancel' });
+            return cancelled;
+          }
+          case 'in-progress': {
             if (wp.status === 'awaiting-review' && !body.text) {
               throw invalid([{ path: 'text', message: 'Say what should change.', code: 'required' }]);
             }
-            return requestChanges(ps, wp, body.text ?? '', actor);
+            const changed = requestChanges(ps, wp, body.text ?? '', actor);
+            await startWorkpackWorkflow(ps.project.id, wp.id, actor);
+            return changed;
+          }
           case 'done':
             requireCapability(actor, 'workpack.promote');
             return promoteWorkpack(ps, wp, actor);
@@ -473,22 +567,25 @@ export function buildRouteRegistry(): ServerRouteOptions[] {
       pattern: '/workpacks/:id/request-changes',
       capability: 'workpack.requestChanges',
       body: TextRequestSchema,
-      handler: ({ ps, actor, params, req, body }) => {
+      handler: async ({ ps, actor, params, req, body }) => {
         const wp = workpackById(ps, params.id ?? '');
         const mockReq = new Request('http://localhost', { headers: req.headers as any });
         checkIfMatch(mockReq, wp.version, wp.id);
-        return requestChanges(ps, wp, body.text, actor);
+        const updated = requestChanges(ps, wp, body.text, actor);
+        await startWorkpackWorkflow(ps.project.id, wp.id, actor);
+        return updated;
       },
     },
     {
       method: 'POST',
       pattern: '/workpacks/:id/pause',
       capability: 'workpack.pause',
-      handler: ({ ps, actor, params, req }) => {
+      handler: async ({ ps, actor, params, req }) => {
         const wp = workpackById(ps, params.id ?? '');
         const mockReq = new Request('http://localhost', { headers: req.headers as any });
         checkIfMatch(mockReq, wp.version, wp.id);
         pauseWorkpack(ps, wp, actor);
+        await signalWorkpackWorkflow(ps.project.id, wp.id, { type: 'pause', reason: 'manual-workpack' });
         return wp;
       },
     },
@@ -496,11 +593,12 @@ export function buildRouteRegistry(): ServerRouteOptions[] {
       method: 'POST',
       pattern: '/workpacks/:id/resume',
       capability: 'workpack.pause',
-      handler: ({ ps, actor, params, req }) => {
+      handler: async ({ ps, actor, params, req }) => {
         const wp = workpackById(ps, params.id ?? '');
         const mockReq = new Request('http://localhost', { headers: req.headers as any });
         checkIfMatch(mockReq, wp.version, wp.id);
         resumeWorkpack(ps, wp, actor);
+        await signalWorkpackWorkflow(ps.project.id, wp.id, { type: 'resume', reason: 'manual-workpack' });
         return wp;
       },
     },
@@ -520,11 +618,13 @@ export function buildRouteRegistry(): ServerRouteOptions[] {
       pattern: '/workpacks/:id/fork',
       capability: 'workpack.fork',
       status: 201,
-      handler: ({ ps, actor, params, req }) => {
+      handler: async ({ ps, actor, params, req }) => {
         const wp = workpackById(ps, params.id ?? '');
         const mockReq = new Request('http://localhost', { headers: req.headers as any });
         checkIfMatch(mockReq, wp.version, wp.id);
-        return forkWorkpack(ps, wp, actor);
+        const forked = forkWorkpack(ps, wp, actor);
+        await startWorkpackWorkflow(ps.project.id, forked.id, actor);
+        return forked;
       },
     },
     {
@@ -658,14 +758,28 @@ export function buildRouteRegistry(): ServerRouteOptions[] {
       capability: 'steering.inject',
       body: SteerRequestSchema,
       status: 201,
-      handler: ({ ps, actor, params, body }) => inject(ps, params.id ?? '', body.text, body.kind, actor),
+      handler: async ({ ps, actor, params, body }) => {
+        const hint = inject(ps, params.id ?? '', body.text, body.kind, actor);
+        const run = ps.runs.find((r) => r.id === (params.id ?? ''));
+        if (run) {
+          await signalWorkpackWorkflow(ps.project.id, run.workpackId, { type: 'steer', text: body.text });
+        }
+        return hint;
+      },
     },
     {
       method: 'POST',
       pattern: '/steering/:id/approve',
       capability: 'steering.approve',
       body: ApproveRequestSchema,
-      handler: ({ ps, actor, params, body }) => approveSuggestion(ps, params.id ?? '', body.kind, actor),
+      handler: async ({ ps, actor, params, body }) => {
+        const approved = approveSuggestion(ps, params.id ?? '', body.kind, actor);
+        const run = ps.runs.find((r) => r.id === approved.hint.runId);
+        if (run) {
+          await signalWorkpackWorkflow(ps.project.id, run.workpackId, { type: 'steer', text: approved.hint.text });
+        }
+        return approved;
+      },
     },
     {
       method: 'POST',
@@ -763,116 +877,16 @@ export function buildRouteRegistry(): ServerRouteOptions[] {
       method: 'POST',
       pattern: '/agents/:id/run',
       capability: 'agent.run',
-      handler: async ({ ps, actor, params, body, db }) => {
+      handler: async ({ ps, actor, params, body }) => {
         const agent = agentById(ps, params.id ?? '');
         const reqBody = (body && typeof body === 'object' ? body : {}) as {
           model?: string;
           prompt?: string;
         };
-
-        const gateway = getProviderGatewayView(db, ps.project.id);
-        const activeProvider = gateway.activeProvider;
-        const customProvider = getCustomProvider(db, ps.project.id, activeProvider);
-        const providerMeta = getProviderMeta(activeProvider, gateway.customProviders);
-        const apiKey = getProviderSecret(db, ps.project.id, activeProvider);
-        const canCallLive = Boolean(apiKey) || Boolean(customProvider && !customProvider.requiresApiKey);
-
-        // If no live credentials are saved for the active provider, fall back to simulated intake cycle
-        if (!canCallLive) {
-          if (!agent.canRunNow) {
-            throw conflict(
-              'provider_key_required',
-              `Save a ${providerMeta.name} API key in Settings to run ${agent.name} live.`,
-            );
-          }
-          const sim = runAgentCycle(ps, agent, actor);
-          return { ...sim, live: false };
-        }
-
-        // Resolve exact pinned live model for this agent
-        const lineup = gateway.modelsByProvider[activeProvider] ?? [];
-        const requestedOptionId = reqBody.model ?? gateway.agentModels[agent.id];
-        const boundOption =
-          lineup.find((m) => m.id === requestedOptionId || m.pinnedModel === requestedOptionId) ??
-          lineup.find((m) => m.tier === defaultModelForAgent(agent.id, activeProvider, lineup).tier) ??
-          lineup[0];
-
-        if (!boundOption) {
-          throw conflict(
-            'provider_models_missing',
-            `No models are configured for ${providerMeta.name}. Add at least one model in Settings.`,
-          );
-        }
-
-        const activeVersion = activeVersionOf(agent);
-        const openWorkpacks = ps.workpacks.filter(
-          (w) => !w.archived && !['done', 'failed', 'cancelled'].includes(w.status),
-        );
-        const openEpics = ps.epics.filter((e) => !['completed', 'failed', 'cancelled'].includes(e.status));
-
-        const defaultUserPrompt = [
-          `Repository: ${ps.project.repo} (branch: ${ps.project.defaultBranch})`,
-          `Active Epics (${openEpics.length}): ${openEpics.slice(0, 3).map((e) => `${e.id} "${e.title}" [${e.status}]`).join('; ') || 'none'}`,
-          `Active Workpacks (${openWorkpacks.length}): ${openWorkpacks.slice(0, 5).map((w) => `${w.id} "${w.title}" [${w.status}, ${w.priority}]`).join('; ') || 'none'}`,
-          '',
-          `Perform a concise live readiness & triage check in your role as ${agent.name} (${agent.role}). Summarize your top 2-3 immediate actions or observations for this repository in under 120 words.`,
-        ].join('\n');
-
-        const prevStatus = agent.status;
-        setAgentStatus(ps, agent.id, 'working');
-
-        try {
-          const liveResult = await invokeLiveModel({
-            provider: activeProvider,
-            apiKey,
-            apiFormat: customProvider?.apiFormat,
-            baseUrl: customProvider?.baseUrl,
-            model: boundOption.pinnedModel,
-            systemPrompt: activeVersion.config.systemPrompt,
-            userPrompt: reqBody.prompt?.trim() || defaultUserPrompt,
-            temperature: activeVersion.config.model.temperature,
-            maxOutputTokens: 512,
-          });
-
-          agent.tokens24h += liveResult.totalTokens;
-          let processed = 1;
-          let filed = 0;
-
-          if (agent.canRunNow) {
-            try {
-              const cycle = runAgentCycle(ps, agent, actor);
-              processed = Math.max(1, cycle.processed);
-              filed = cycle.filed;
-            } catch {
-              // If GitHub integration is paused, still return the live LLM result
-            }
-          }
-
-          setAgentStatus(ps, agent.id, prevStatus === 'degraded' ? 'degraded' : 'idle');
-          recordAudit(ps, actor, 'agent.live_invocation', {
-            agentId: agent.id,
-            provider: activeProvider,
-            model: liveResult.model,
-            tokens: liveResult.totalTokens,
-            latencyMs: liveResult.latencyMs,
-          });
-
-          return {
-            agentId: agent.id,
-            processed,
-            filed,
-            live: true,
-            provider: activeProvider,
-            model: liveResult.model,
-            output: liveResult.text,
-            tokensUsed: liveResult.totalTokens,
-            latencyMs: liveResult.latencyMs,
-          };
-        } catch (err) {
-          setAgentStatus(ps, agent.id, prevStatus === 'working' ? 'idle' : prevStatus);
-          const msg = err instanceof Error ? err.message : 'Live LLM request failed';
-          throw new ApiProblem(502, 'provider_invocation_failed', msg);
-        }
+        return await runAgentWorkflow(ps.project.id, agent.id, actor, {
+          ...(reqBody.model ? { model: reqBody.model } : {}),
+          ...(reqBody.prompt ? { prompt: reqBody.prompt } : {}),
+        });
       },
     },
     {

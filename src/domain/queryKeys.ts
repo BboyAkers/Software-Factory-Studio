@@ -30,10 +30,14 @@ export const keys = {
   epic: (p: string, id: string) => ['p', p, 'epics', 'detail', id] as const,
   intake: (p: string) => ['p', p, 'intake'] as const,
 
-  // pipeline
+  // pipeline & DBOS workflows
   pipeline: (p: string) => ['p', p, 'pipeline'] as const,
   pipelineStatus: (p: string) => ['p', p, 'pipeline', 'status'] as const,
   stages: (p: string, epicId: string | null) => ['p', p, 'pipeline', 'stages', epicId] as const,
+  workflows: (p: string) => ['p', p, 'workflows'] as const,
+  workflowHealth: (p: string) => ['p', p, 'workflows', 'health'] as const,
+  workflowList: (p: string, filters: Filters = {}) => ['p', p, 'workflows', 'list', filters] as const,
+  workflow: (p: string, id: string) => ['p', p, 'workflows', 'detail', id] as const,
 
   // runs
   runs: (p: string) => ['p', p, 'runs'] as const,

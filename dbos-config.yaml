@@ -1,0 +1,6 @@
+name: software-factory-studio
+language: node
+system_database_url: ${DBOS_SYSTEM_DATABASE_URL}
+telemetry:
+  logs:
+    logLevel: info

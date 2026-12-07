@@ -1,0 +1,21 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: software-factory-dbos-pg
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${DBOS_PG_PASSWORD:-dbos}
+      POSTGRES_DB: software_factory_dbos
+    ports:
+      - "${DBOS_PG_PORT:-5432}:5432"
+    volumes:
+      - dbos_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d software_factory_dbos"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+volumes:
+  dbos_pgdata:

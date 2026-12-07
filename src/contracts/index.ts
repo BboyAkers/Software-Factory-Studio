@@ -13,3 +13,4 @@ export * from './dsl';
 export * from './events';
 export * from './terminal';
 export * from './webhooks';
+export * from './workflows';

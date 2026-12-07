@@ -29,6 +29,7 @@ import type {
   SteeringSuggestion,
   TerminalLine,
   VaultKey,
+  WorkflowDetail,
   Workpack,
 } from '../../contracts';
 import { ReservationLedger } from '../../domain/budget';
@@ -210,6 +211,7 @@ export interface ProjectState {
   agents: AgentRecord[];
   integrations: Integration[];
   customProviders: CustomProviderConfig[];
+  workflows: WorkflowDetail[];
   providerGateway: {
     activeProvider: string | null;
     modelsByProvider: Record<string, ProviderModelOption[]>;
@@ -312,6 +314,7 @@ export function createProjectState(store: Store, project: Project, nowMs: number
     agents: [],
     integrations: [],
     customProviders: [],
+    workflows: [],
     providerGateway: {
       activeProvider: null,
       modelsByProvider: {},

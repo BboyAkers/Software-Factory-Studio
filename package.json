@@ -12,9 +12,12 @@
     "typecheck": "tsc -p tsconfig.app.json --noEmit --incremental false",
     "preview": "vite preview",
     "server": "tsx server/index.ts",
-    "dev:server": "tsx watch server/index.ts"
+    "dev:server": "tsx watch server/index.ts",
+    "dbos:pg:up": "docker compose up -d postgres",
+    "dbos:pg:down": "docker compose down"
   },
   "dependencies": {
+    "@dbos-inc/dbos-sdk": "^5.7.0",
     "@tailwindcss/vite": "^4.3.3",
     "@tanstack/react-query": "^5.105.0",
     "@tanstack/react-router": "^1.170.46",

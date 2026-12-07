@@ -224,6 +224,7 @@ export const AgentCycleResultSchema = z.object({
   output: z.string().optional(),
   tokensUsed: z.number().int().optional(),
   latencyMs: z.number().int().optional(),
+  workflowID: z.string().optional(),
 });
 export type AgentCycleResult = z.infer<typeof AgentCycleResultSchema>;
 

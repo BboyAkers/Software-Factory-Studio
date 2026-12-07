@@ -4,6 +4,7 @@ import { createStore } from '../src/mocks/backend/store';
 import { closeDatabase, initDatabase } from './db/database';
 import { createSchema } from './db/schema';
 import { initAndSeedDatabase } from './db/seed';
+import { initDbosRuntime, shutdownDbosRuntime } from './dbos/runtime';
 import { handleSseStream } from './events';
 import { handleCors } from './http';
 import { createDispatcher } from './routes';
@@ -27,6 +28,9 @@ async function startServer(): Promise<void> {
   // 3. Initialize in-memory store and seed SQLite if empty
   const store = createStore();
   await initAndSeedDatabase(db, store);
+
+  // 3.5. Initialize DBOS durable workflow engine (PostgreSQL or SQLite fallback)
+  await initDbosRuntime(store, db);
 
   // 4. Create HTTP Server
   const dispatcher = createDispatcher(store, db);
@@ -77,9 +81,13 @@ async function startServer(): Promise<void> {
     console.log('\nGracefully shutting down...');
     wss.close();
     server.close(() => {
-      closeDatabase();
-      console.log('Server and database closed. Bye!');
-      process.exit(0);
+      void shutdownDbosRuntime()
+        .catch((err) => console.error('[DBOS] Shutdown error:', err))
+        .finally(() => {
+          closeDatabase();
+          console.log('Server and database closed. Bye!');
+          process.exit(0);
+        });
     });
   };
 

@@ -6,7 +6,14 @@ import { Page, PageHeader } from '../../components/layout/Page';
 import { Badge, Button, Card, ErrorState, Icon, IconButton, Skeleton, StatusDot } from '../../components/ui';
 import { write } from '../../api/endpoints';
 import { isQueued, useApiMutation } from '../../api/mutations';
-import { useAgents, useIntegrations, useProjectId, useProviderGatewayQuery } from '../../api/queries';
+import {
+  useAgents,
+  useDbosHealth,
+  useIntegrations,
+  useProjectId,
+  useProviderGatewayQuery,
+  useWorkflows,
+} from '../../api/queries';
 import { useCan } from '../../app/session';
 import { useNow } from '../../app/useNow';
 import { connectionStore, deriveConnection } from '../../api/state';
@@ -22,6 +29,11 @@ import {
   useProviderGateway,
   type ModelProviderId,
 } from '../../domain/providerModels';
+import { relativeTime } from '../../domain/format';
+import {
+  WORKFLOW_STATUS_TONE,
+  WorkflowInspectorDrawer,
+} from '../mission-control/components/WorkflowInspectorDrawer';
 import { AgentHierarchyTree } from './components/AgentHierarchyTree';
 import { AgentTuningDrawer } from './components/AgentTuningDrawer';
 import { useRunAgentMutation } from './mutations/useRunAgentMutation';
@@ -70,6 +82,8 @@ export default function FleetTuningPage() {
   const { data: agents, isLoading, error, refetch } = useAgents();
   const { data: integrations } = useIntegrations();
   const { data: serverGateway } = useProviderGatewayQuery();
+  const { data: dbosHealth } = useDbosHealth();
+  const { data: recentWorkflows } = useWorkflows({ limit: 8 });
   const localGatewayState = useProviderGateway();
 
   const canTune = useCan('agent.tune');
@@ -91,6 +105,7 @@ export default function FleetTuningPage() {
 
   const [runningAgentId, setRunningAgentId] = useState<string | null>(null);
   const [tuningAgent, setTuningAgent] = useState<Agent | null>(null);
+  const [inspectWorkflowID, setInspectWorkflowID] = useState<string | null>(null);
   const [isSavingPreferences, setIsSavingPreferences] = useState(false);
   const [lastLiveRun, setLastLiveRun] = useState<LiveRunResultState | null>(null);
 
@@ -317,6 +332,12 @@ export default function FleetTuningPage() {
                 ? `Live · ${providerMeta.name}`
                 : `No Live Key · ${providerMeta.name}`}
             </Badge>
+            <Badge
+              tone={dbosHealth?.mode === 'dbos-postgres' ? 'success' : 'neutral'}
+              icon="account_tree"
+            >
+              {dbosHealth?.mode === 'dbos-postgres' ? 'DBOS · Postgres' : 'DBOS · Fallback'}
+            </Badge>
             {unsavedCount > 0 ? (
               <Badge tone="warning" icon="pending">
                 {unsavedCount} Unsaved {unsavedCount === 1 ? 'Change' : 'Changes'}
@@ -394,6 +415,15 @@ export default function FleetTuningPage() {
                   {lastLiveRun.result.tokensUsed} tokens
                 </Badge>
               )}
+              {lastLiveRun.result.workflowID && (
+                <button
+                  type="button"
+                  onClick={() => setInspectWorkflowID(lastLiveRun.result.workflowID!)}
+                  className="font-mono text-[11px] text-brand hover:underline"
+                >
+                  DBOS: {lastLiveRun.result.workflowID}
+                </button>
+              )}
             </div>
             <IconButton
               icon="close"
@@ -437,6 +467,47 @@ export default function FleetTuningPage() {
         />
       )}
 
+      {/* Recent DBOS Durable Workflows */}
+      {recentWorkflows && recentWorkflows.length > 0 && (
+        <section className="mt-8 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-fluent-border pb-2.5">
+            <div className="font-mono text-[12px] font-medium uppercase tracking-[0.14em] flex items-center gap-1.5">
+              <span className="text-on-surface-muted">// </span>
+              <span className="text-fluent-blue-light">RECENT DBOS AGENT WORKFLOWS</span>
+            </div>
+            <AppLink to="mission" className="text-[12px] font-medium text-brand hover:underline">
+              Open Mission Control
+            </AppLink>
+          </div>
+          <div className="grid grid-cols-1 gap-2.5 md:grid-cols-2 lg:grid-cols-4">
+            {recentWorkflows.slice(0, 4).map((wf) => (
+              <button
+                key={wf.workflowID}
+                type="button"
+                onClick={() => setInspectWorkflowID(wf.workflowID)}
+                className="focus-ring flex flex-col justify-between rounded-lg border border-fluent-border bg-surface-card p-3.5 text-left transition-colors hover:border-fluent-border-hover"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="truncate font-mono text-[12px] font-semibold text-brand">
+                    {wf.workpackId ?? wf.epicId ?? wf.agentId ?? wf.workflowID}
+                  </span>
+                  <Badge tone={WORKFLOW_STATUS_TONE[wf.status] ?? 'neutral'} mono className="h-4 px-1.5 text-[10px]">
+                    {wf.status}
+                  </Badge>
+                </div>
+                <div className="mt-1.5 truncate text-[12px] text-on-surface-variant">
+                  {wf.phase ?? wf.workflowName}
+                </div>
+                <div className="mt-2 flex items-center justify-between font-mono text-[11px] text-on-surface-muted">
+                  <span>{wf.queueName ?? 'direct'} · {wf.stepsCount} steps</span>
+                  <span>{relativeTime(wf.createdAt, now)}</span>
+                </div>
+              </button>
+            ))}
+          </div>
+        </section>
+      )}
+
       {/* System Prompt & Tuning Drawer */}
       <AgentTuningDrawer
         agent={tuningAgent}
@@ -450,6 +521,14 @@ export default function FleetTuningPage() {
         isSaving={saveMutation.isPending}
         canTuneAllowed={canTune.allowed}
         isOffline={isOffline}
+      />
+
+      {/* DBOS Workflow Step Inspector Drawer */}
+      <WorkflowInspectorDrawer
+        workflowID={inspectWorkflowID}
+        open={Boolean(inspectWorkflowID)}
+        onClose={() => setInspectWorkflowID(null)}
+        onSelectWorkflow={(id) => setInspectWorkflowID(id)}
       />
     </Page>
   );

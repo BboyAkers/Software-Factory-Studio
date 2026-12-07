@@ -2,7 +2,7 @@ import { QueryClient, queryOptions, useQuery } from '@tanstack/react-query';
 import type { AttributionBy, OverviewWindow, SearchScope } from '../contracts';
 import { keys } from '../domain/queryKeys';
 import { isApiError } from './client';
-import { read, type AuditFilters, type WorkpackFilters } from './endpoints';
+import { read, type AuditFilters, type WorkflowFilters, type WorkpackFilters } from './endpoints';
 import { sessionStore, useStoreSelector } from './state';
 
 /**
@@ -34,6 +34,9 @@ export const q = {
 
   pipelineStatus: (p: string) => queryOptions({ queryKey: keys.pipelineStatus(p), queryFn: () => read.pipelineStatus(p), enabled: p !== '' }),
   stages: (p: string, epic: string | null) => queryOptions({ queryKey: keys.stages(p, epic), queryFn: () => read.pipelineStages(p, epic), enabled: p !== '' }),
+  workflowHealth: (p: string) => queryOptions({ queryKey: keys.workflowHealth(p), queryFn: () => read.workflowHealth(p), enabled: p !== '', refetchInterval: 5_000 }),
+  workflows: (p: string, filters: WorkflowFilters = {}) => queryOptions({ queryKey: keys.workflowList(p, filters), queryFn: () => read.workflows(p, filters), enabled: p !== '', refetchInterval: 4_000 }),
+  workflow: (p: string, id: string | null) => queryOptions({ queryKey: keys.workflow(p, id ?? ''), queryFn: () => read.workflow(p, id!), enabled: p !== '' && !!id, refetchInterval: 3_000 }),
 
   epics: (p: string, filters: { status?: string; q?: string } = {}) => queryOptions({ queryKey: keys.epicList(p, filters), queryFn: () => read.epics(p, filters), enabled: p !== '' }),
   epic: (p: string, id: string | null) => queryOptions({ queryKey: keys.epic(p, id ?? ''), queryFn: () => read.epic(p, id!), enabled: p !== '' && !!id }),
@@ -95,6 +98,9 @@ export const useProjects = () => useQuery(q.projects());
 
 export const usePipelineStatus = () => useQuery(q.pipelineStatus(useProjectId()));
 export const useStages = (epic: string | null) => useQuery(q.stages(useProjectId(), epic));
+export const useDbosHealth = () => useQuery(q.workflowHealth(useProjectId()));
+export const useWorkflows = (filters: WorkflowFilters = {}) => useQuery(q.workflows(useProjectId(), filters));
+export const useWorkflow = (id: string | null) => useQuery(q.workflow(useProjectId(), id));
 
 export const useEpics = (filters: { status?: string; q?: string } = {}) => useQuery(q.epics(useProjectId(), filters));
 export const useEpic = (id: string | null) => useQuery(q.epic(useProjectId(), id));

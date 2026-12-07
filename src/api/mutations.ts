@@ -5,11 +5,14 @@ import {
   type Contract,
   type CreateWorkpackRequest,
   type Epic,
+  type ForkWorkflowRequest,
   type HintKind,
   type PipelineToggle,
   type SteeringHint,
   type SteeringSuggestion,
   type UpdateBudgetResponse,
+  type WorkflowDetail,
+  type WorkflowSummary,
   type Workpack,
 } from '../contracts';
 import { keys } from '../domain/queryKeys';
@@ -320,6 +323,76 @@ export const useUpdateBudget = () =>
     invalidate: (p) => [keys.budget(p), [...keys.budget(p), 'attribution'], keys.pipeline(p), keys.workpackLists(p)],
     success: ({ resumedRuns }) => (resumedRuns > 0 ? `Cap raised. Resumed ${resumedRuns} workpack${resumedRuns === 1 ? '' : 's'}, P0 first.` : 'Budget saved.'),
     errorToast: false,
+  });
+
+// ---------------------------------------------------------------------------
+// DBOS Durable Workflows
+// ---------------------------------------------------------------------------
+
+export const useRunWorkpackWorkflow = () =>
+  useApiMutation<string, WorkflowSummary>({
+    call: (workpackId) => write.workflow.runWorkpack(workpackId),
+    invalidate: (p, workpackId) => [
+      keys.workflows(p),
+      keys.workpacks(p),
+      keys.workpack(p, workpackId),
+      keys.agents(p),
+      keys.pipeline(p),
+    ],
+    success: (wf) => `Enqueued DBOS workflow ${wf.workflowID} on ${wf.queueName ?? 'q.workpacks'}.`,
+    subject: (workpackId) => `${workpackId} workflow`,
+  });
+
+export const useRunEpicWorkflow = () =>
+  useApiMutation<string, WorkflowSummary>({
+    call: (epicId) => write.workflow.runEpic(epicId),
+    invalidate: (p, epicId) => [
+      keys.workflows(p),
+      keys.epics(p),
+      keys.epic(p, epicId),
+      keys.workpackLists(p),
+      keys.pipeline(p),
+    ],
+    success: (wf) => `Started DBOS Epic workflow ${wf.workflowID}.`,
+    subject: (epicId) => `${epicId} workflow`,
+  });
+
+export const useCancelWorkflow = () =>
+  useApiMutation<string, WorkflowDetail>({
+    call: (workflowID) => write.workflow.cancel(workflowID),
+    invalidate: (p, workflowID) => [
+      keys.workflows(p),
+      keys.workflow(p, workflowID),
+      keys.workpackLists(p),
+      keys.pipeline(p),
+    ],
+    success: (wf) => `Cancelled workflow ${wf.workflowID}.`,
+    subject: (workflowID) => workflowID,
+  });
+
+export const useResumeWorkflow = () =>
+  useApiMutation<string, WorkflowDetail>({
+    call: (workflowID) => write.workflow.resume(workflowID),
+    invalidate: (p, workflowID) => [
+      keys.workflows(p),
+      keys.workflow(p, workflowID),
+      keys.workpackLists(p),
+      keys.pipeline(p),
+    ],
+    success: (wf) => `Resumed workflow ${wf.workflowID} from its last checkpoint.`,
+    subject: (workflowID) => workflowID,
+  });
+
+export const useForkWorkflow = () =>
+  useApiMutation<{ workflowID: string; body: ForkWorkflowRequest }, WorkflowDetail>({
+    call: ({ workflowID, body }) => write.workflow.fork(workflowID, body),
+    invalidate: (p, { workflowID }) => [
+      keys.workflows(p),
+      keys.workflow(p, workflowID),
+      keys.workpackLists(p),
+    ],
+    success: (wf) => `Forked into workflow ${wf.workflowID}.`,
+    subject: ({ workflowID }) => workflowID,
   });
 
 export type { ApiError, Budget };

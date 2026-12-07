@@ -18,6 +18,7 @@ export function useRunAgentMutation() {
       keys.intake(projectId),
       keys.epics(projectId),
       keys.fleetStats(projectId),
+      keys.workflows(projectId),
     ],
     success: (result) =>
       result.live && result.model

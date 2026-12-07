@@ -299,7 +299,48 @@ export function createSchema(db: DatabaseSync): void {
       updatedAt TEXT NOT NULL
     );
 
+    -- DBOS Workflow Index & Local SQLite Fallback Checkpoint Tables
+    CREATE TABLE IF NOT EXISTS workflow_runs (
+      workflowID TEXT PRIMARY KEY,
+      projectId TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+      kind TEXT NOT NULL,
+      workflowName TEXT NOT NULL,
+      status TEXT NOT NULL,
+      queueName TEXT,
+      agentId TEXT,
+      workpackId TEXT,
+      epicId TEXT,
+      priority INTEGER NOT NULL DEFAULT 100,
+      recoveryAttempts INTEGER NOT NULL DEFAULT 0,
+      parentWorkflowID TEXT,
+      forkedFrom TEXT,
+      phase TEXT,
+      inputJson TEXT NOT NULL DEFAULT '[]',
+      outputJson TEXT,
+      eventsJson TEXT NOT NULL DEFAULT '{}',
+      error TEXT,
+      createdAt TEXT NOT NULL,
+      updatedAt TEXT,
+      completedAt TEXT
+    );
+
+    CREATE TABLE IF NOT EXISTS workflow_steps (
+      workflowID TEXT NOT NULL REFERENCES workflow_runs(workflowID) ON DELETE CASCADE,
+      functionID INTEGER NOT NULL,
+      name TEXT NOT NULL,
+      status TEXT NOT NULL,
+      outputJson TEXT,
+      error TEXT,
+      childWorkflowID TEXT,
+      startedAt TEXT,
+      completedAt TEXT,
+      PRIMARY KEY (workflowID, functionID)
+    );
+
     -- Indexes for fast queries
+    CREATE INDEX IF NOT EXISTS idx_workflow_runs_project ON workflow_runs(projectId, createdAt);
+    CREATE INDEX IF NOT EXISTS idx_workflow_runs_workpack ON workflow_runs(projectId, workpackId);
+    CREATE INDEX IF NOT EXISTS idx_workflow_runs_epic ON workflow_runs(projectId, epicId);
     CREATE INDEX IF NOT EXISTS idx_workpacks_project ON workpacks(projectId);
     CREATE INDEX IF NOT EXISTS idx_workpacks_status ON workpacks(projectId, status);
     CREATE INDEX IF NOT EXISTS idx_workpacks_epic ON workpacks(projectId, epicId);

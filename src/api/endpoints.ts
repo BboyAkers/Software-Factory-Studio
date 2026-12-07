@@ -12,6 +12,7 @@ import {
   ConnectivityResultSchema,
   ContractSchema,
   CustomProviderMutationResponseSchema,
+  DbosHealthSchema,
   DispatchResponseSchema,
   EpicDetailSchema,
   EpicSchema,
@@ -53,6 +54,8 @@ import {
   UpdateBudgetResponseSchema,
   VaultKeySchema,
   VerifyResultSchema,
+  WorkflowDetailSchema,
+  WorkflowSummarySchema,
   WorkpackDetailSchema,
   WorkpackDiffSchema,
   WorkpackSchema,
@@ -62,6 +65,7 @@ import {
   type ConnectRequest,
   type CreateCustomProviderRequest,
   type CreateWorkpackRequest,
+  type ForkWorkflowRequest,
   type HintKind,
   type OverviewWindow,
   type PutVaultKeyRequest,
@@ -113,6 +117,16 @@ const get = <T>(project: string, path: string, schema: z.ZodType<T>, query?: Que
 // Reads
 // ---------------------------------------------------------------------------
 
+export type WorkflowFilters = {
+  kind?: string;
+  status?: string;
+  agentId?: string;
+  workpackId?: string;
+  epicId?: string;
+  queueName?: string;
+  limit?: number;
+};
+
 export type AuditFilters = {
   workpack?: string;
   actor?: string;
@@ -142,6 +156,19 @@ export const read = {
 
   pipelineStatus: (p: string) => get(p, '/pipeline/status', PipelineStatusSchema),
   pipelineStages: (p: string, epic?: string | null) => get(p, '/pipeline/stages', PipelineStagesSchema, { epic }),
+
+  workflowHealth: (p: string) => get(p, '/workflows/health', DbosHealthSchema),
+  workflows: (p: string, filters: WorkflowFilters = {}) =>
+    get(p, '/workflows', z.array(WorkflowSummarySchema), {
+      kind: filters.kind,
+      status: filters.status,
+      agentId: filters.agentId,
+      workpackId: filters.workpackId,
+      epicId: filters.epicId,
+      queueName: filters.queueName,
+      limit: filters.limit,
+    }),
+  workflow: (p: string, id: string) => get(p, `/workflows/${id}`, WorkflowDetailSchema),
 
   epics: (p: string, filters: { status?: string; q?: string } = {}) => get(p, '/epics', pagedSchema(EpicSchema), { limit: 200, ...filters }),
   epic: (p: string, id: string) => get(p, `/epics/${id}`, EpicDetailSchema),
@@ -209,6 +236,19 @@ export const write = {
   pipeline: {
     pause: () => call({ method: 'POST', path: '/pipeline/pause', schema: PipelineToggleSchema }),
     resume: () => call({ method: 'POST', path: '/pipeline/resume', schema: PipelineToggleSchema }),
+  },
+
+  workflow: {
+    runWorkpack: (workpackId: string) =>
+      call({ method: 'POST', path: `/workpacks/${workpackId}/run`, schema: WorkflowSummarySchema }),
+    runEpic: (epicId: string) =>
+      call({ method: 'POST', path: `/epics/${epicId}/run`, schema: WorkflowSummarySchema }),
+    cancel: (workflowID: string) =>
+      call({ method: 'POST', path: `/workflows/${workflowID}/cancel`, schema: WorkflowDetailSchema }),
+    resume: (workflowID: string) =>
+      call({ method: 'POST', path: `/workflows/${workflowID}/resume`, schema: WorkflowDetailSchema }),
+    fork: (workflowID: string, body: ForkWorkflowRequest) =>
+      call({ method: 'POST', path: `/workflows/${workflowID}/fork`, body, schema: WorkflowDetailSchema }),
   },
 
   epic: {
