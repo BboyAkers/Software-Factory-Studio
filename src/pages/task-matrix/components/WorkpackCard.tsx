@@ -13,6 +13,7 @@ import {
   useResumeWorkpack,
   useForkWorkpack,
   usePromoteWorkpack,
+  useRunWorkpackWorkflow,
 } from '../../../api/mutations';
 import {
   Avatar,
@@ -54,8 +55,10 @@ export function WorkpackCard({
   const resumeMutation = useResumeWorkpack();
   const forkMutation = useForkWorkpack();
   const promoteMutation = usePromoteWorkpack();
+  const runWorkflowMutation = useRunWorkpackWorkflow();
 
   const pauseCan = useCan('workpack.pause');
+  const runCan = useCan('agent.run');
   const cancelCan = useCan('workpack.cancel');
   const requestChangesCan = useCan('workpack.requestChanges');
   const promoteCan = useCan('workpack.promote');
@@ -105,6 +108,17 @@ export function WorkpackCard({
       onSelect: handleCopyLink,
     },
   ];
+
+  if (wp.status === 'queued') {
+    menuItems.unshift({
+      id: 'run-dbos',
+      label: 'Run with DBOS',
+      icon: 'play_arrow',
+      disabled: !runCan.allowed || runWorkflowMutation.isPending,
+      reason: runCan.reason,
+      onSelect: () => runWorkflowMutation.mutate(wp.id),
+    });
+  }
 
   if (getAction('requestChanges')?.enabled) {
     menuItems.unshift({
@@ -262,9 +276,9 @@ export function WorkpackCard({
       {/* Progress bar during in-progress */}
       {wp.status === 'in-progress' && (
         <div className="flex flex-col gap-1 my-0.5">
-          <ProgressBar value={wp.completeness * 100} label="Progress" size="sm" />
+          <ProgressBar value={wp.completeness} label="Progress" size="sm" />
           <div className="flex items-center justify-between text-[11px] text-on-surface-variant">
-            <span>{Math.round(wp.completeness * 100)}%</span>
+            <span>{Math.round(wp.completeness)}%</span>
             <span>
               +{wp.linesAdded} −{wp.linesRemoved}
             </span>

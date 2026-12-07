@@ -507,6 +507,31 @@ export function buildRouteRegistry(): ServerRouteOptions[] {
     },
     {
       method: 'POST',
+      pattern: '/workpacks/clear',
+      capability: 'workpack.cancel',
+      handler: ({ ps, actor, db }) => {
+        const cleared = ps.workpacks.length;
+        ps.workpacks = [];
+        ps.runs = [];
+        ps.logs.clear();
+        ps.reasoning.clear();
+        ps.files.clear();
+        ps.gateResults = [];
+        ps.screenshots.clear();
+        ps.suggestions = [];
+        ps.hints = [];
+        ps.inbox.clear();
+        ps.attached.clear();
+        for (const epic of ps.epics) {
+          epic.workpackIds = [];
+        }
+        recordAudit(ps, actor, 'workpacks.cleared', { cleared });
+        saveProject(db, ps);
+        return { cleared };
+      },
+    },
+    {
+      method: 'POST',
       pattern: '/workpacks/:id/run',
       capability: 'agent.run',
       status: 202,

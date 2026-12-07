@@ -6,7 +6,7 @@ import {
 import type { Store } from '../../src/mocks/backend/store';
 import { seedWorld } from '../../src/mocks/seeds';
 import { getProviderGatewayView, listConfiguredProviders } from '../llm/vault';
-import { saveProject } from './sync';
+import { loadProjectFromDb, saveProject } from './sync';
 
 function syncProviderIntegrationsFromVault(db: DatabaseSync, store: Store): void {
   for (const ps of store.projects.values()) {
@@ -110,6 +110,7 @@ export async function initAndSeedDatabase(db: DatabaseSync, store: Store): Promi
         ps.project.name = p.name;
         ps.project.repo = p.repo;
         ps.project.defaultBranch = p.defaultBranch;
+        loadProjectFromDb(db, ps);
       }
     }
 

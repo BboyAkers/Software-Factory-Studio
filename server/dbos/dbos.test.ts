@@ -21,6 +21,11 @@ import {
   startEpicWorkflow,
   startWorkpackWorkflow,
 } from './runtime';
+import {
+  isSafeRepoRelativePath,
+  parseSynthesizedFiles,
+  scanGeneratedFilesForSecrets,
+} from '../git/pr';
 import { DBOS_QUEUE_DEFINITIONS, dbosPriorityFor, queueForAgent } from './queues';
 
 const ADMIN_ACTOR: Actor = {
@@ -136,15 +141,41 @@ describe('server/dbos — durable agent workflows, queues, checkpoints, and fork
         'startSynthesisAttempt:1',
         'executeCodecraftSynthesis:1',
         'runVerificationGates:1',
+        'runSecOpsReview:1',
+        'docuforgePublishPr',
+        'sentrywatchTelemetryCheck',
         'finalizeWorkpack',
       ]),
     );
+    const wfOutput = finished.output as { agentsTested?: string[]; prUrl?: string | null };
+    expect(wfOutput.agentsTested).toEqual([
+      'architect-prime',
+      'codecraft',
+      'gatekeeper',
+      'secops-vanguard',
+      'docuforge',
+      'sentrywatch',
+    ]);
+    expect(wfOutput.prUrl).toMatch(/^https:\/\/github\.com\/.+\/pull\/\d+$/);
 
     const updatedWp = ps.workpacks.find((w) => w.id === wp.id)!;
     expect(updatedWp.status).toBe('awaiting-review');
     expect(updatedWp.completeness).toBe(100);
     expect(updatedWp.commitSha).toBeTruthy();
     expect(updatedWp.prNumber).toBeTruthy();
+
+    // Every one of the 6 specialists should have a recorded Run for this workpack
+    const runAgents = new Set(ps.runs.filter((r) => r.workpackId === wp.id).map((r) => r.agentId));
+    expect(runAgents).toEqual(
+      new Set([
+        'architect-prime',
+        'codecraft',
+        'gatekeeper',
+        'secops-vanguard',
+        'docuforge',
+        'sentrywatch',
+      ]),
+    );
 
     // Forking from step 3 preserves steps 1..2 and creates a new workflow ID
     const forked = await forkProjectWorkflow(DOGFOOD_PROJECT_ID, started.workflowID, 3, ADMIN_ACTOR);
@@ -194,5 +225,42 @@ describe('server/dbos — durable agent workflows, queues, checkpoints, and fork
     const resumed = await resumeProjectWorkflow(DOGFOOD_PROJECT_ID, pausedWf.workflowID, ADMIN_ACTOR);
     expect(resumed.recoveryAttempts).toBe(1);
     expect(['ENQUEUED', 'PENDING', 'SUCCESS']).toContain(resumed.status);
+  });
+
+  it('parses synthesized <file> blocks, validates safe repo paths, and detects leaked secret patterns', () => {
+    expect(isSafeRepoRelativePath('docs/AGENT_FLEET_VERIFICATION.md')).toBe(true);
+    expect(isSafeRepoRelativePath('../outside.ts')).toBe(false);
+    expect(isSafeRepoRelativePath('/etc/passwd')).toBe(false);
+    expect(isSafeRepoRelativePath('.git/config')).toBe(false);
+
+    const llmOutput = [
+      'Here are the generated files:',
+      '<file path="src/domain/agentFleetSmoke.ts">',
+      '```ts',
+      'export const FLEET_SIZE = 6;',
+      '```',
+      '</file>',
+      '<file path="./docs/AGENT_FLEET_VERIFICATION.md">',
+      '# Verification',
+      '</file>',
+    ].join('\n');
+
+    const parsed = parseSynthesizedFiles(llmOutput, [
+      'src/domain/agentFleetSmoke.ts',
+      'docs/AGENT_FLEET_VERIFICATION.md',
+    ]);
+    expect(parsed['src/domain/agentFleetSmoke.ts']).toBe('export const FLEET_SIZE = 6;\n');
+    expect(parsed['docs/AGENT_FLEET_VERIFICATION.md']).toBe('# Verification\n');
+
+    expect(
+      scanGeneratedFilesForSecrets([
+        { path: 'src/clean.ts', content: 'export const ok = true;\n' },
+      ]),
+    ).toEqual([]);
+    expect(
+      scanGeneratedFilesForSecrets([
+        { path: 'src/leak.ts', content: 'const k = "AKIA1234567890ABCDEF";\n' },
+      ]),
+    ).toEqual([{ path: 'src/leak.ts', finding: 'AWS Access Key ID' }]);
   });
 });

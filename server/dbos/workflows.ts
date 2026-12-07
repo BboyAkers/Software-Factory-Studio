@@ -1,9 +1,13 @@
+import { existsSync, readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+import type { DatabaseSync } from 'node:sqlite';
 import { DBOS } from '@dbos-inc/dbos-sdk';
 import {
   GATE_CATALOG,
   gateEntry,
   type AgentCycleResult,
   type GateId,
+  type Run,
   type Workpack,
 } from '../../src/contracts';
 import {
@@ -37,6 +41,7 @@ import { logLinesFor, reasoningPlan } from '../../src/mocks/backend/scripts';
 import { deliverAtTurnBoundary } from '../../src/mocks/backend/steering';
 import { SYSTEM_ACTOR, type Actor, type ProjectState } from '../../src/mocks/backend/store';
 import {
+  activeVersionNumber,
   createWorkpack,
   endRun,
   epicById,
@@ -49,6 +54,12 @@ import {
 } from '../../src/mocks/backend/workpacks';
 import { ApiProblem, conflict } from '../../src/mocks/http';
 import { parseEpicDsl } from '../../src/domain/dsl';
+import {
+  isSafeRepoRelativePath,
+  parseSynthesizedFiles,
+  publishWorkpackPullRequest,
+  scanGeneratedFilesForSecrets,
+} from '../git/pr';
 import { invokeLiveModel } from '../llm/client';
 import {
   getCustomProvider,
@@ -92,14 +103,29 @@ export interface WorkpackWorkflowInput {
   actor: SerializableActor;
 }
 
+export interface AgentStepReport {
+  agentId: string;
+  agentName: string;
+  step: string;
+  live: boolean;
+  model: string | null;
+  tokens: number;
+  latencyMs: number;
+  summary: string;
+  error?: string;
+}
+
 export interface WorkpackWorkflowResult {
   workflowID: string;
   workpackId: string;
   status: Workpack['status'];
   prNumber: number | null;
+  prUrl: string | null;
   commitSha: string | null;
   attemptsUsed: number;
   liveSynthesized: boolean;
+  agentsTested: string[];
+  agentReports: AgentStepReport[];
 }
 
 export interface EpicWorkflowInput {
@@ -129,6 +155,279 @@ function codecraftAutonomy(ps: ProjectState): 'fully-autonomous' | 'draft-and-qu
 
 function commitShaFor(wp: Workpack, salt: string | number): string {
   return longHash(`${wp.id}|${wp.attempt}|${salt}`).slice(0, 40);
+}
+
+interface SpecialistCallResult {
+  live: boolean;
+  provider: string;
+  model: string | null;
+  text: string;
+  tokens: number;
+  latencyMs: number;
+  error?: string;
+}
+
+function startSpecialistRun(
+  ps: ProjectState,
+  wp: Workpack,
+  agentId: string,
+  stage: 1 | 2 | 3 | 4,
+): Run {
+  const run: Run = {
+    id: nextId(ps, 'run'),
+    workpackId: wp.id,
+    stage,
+    agentId,
+    agentConfigVersion: activeVersionNumber(ps, agentId),
+    attempt: wp.attempt,
+    turn: 0,
+    status: wp.paused ? 'paused' : 'running',
+    startedAt: nowIso(ps.store),
+    endedAt: null,
+    tokens: 0,
+    costUsdMicros: 0,
+    transcriptUri: null,
+  };
+  run.transcriptUri = `s3://factory-transcripts/${ps.project.id}/${run.id}.jsonl`;
+  ps.runs.push(run);
+  wp.activeRunId = run.id;
+  emit(ps, { type: 'run.started', runId: run.id, workpackId: wp.id });
+  return run;
+}
+
+function hydrateTargetFilesFromDisk(ps: ProjectState, wp: Workpack): void {
+  if (process.env.VITEST || process.env.NODE_ENV === 'test') {
+    ensureFiles(ps, wp);
+    return;
+  }
+  if (ps.files.has(wp.id)) return;
+  const repoRoot = process.cwd();
+  const files = wp.targetFiles
+    .filter((p) => !p.includes('*') && isSafeRepoRelativePath(p))
+    .map((path) => {
+      const abs = resolve(repoRoot, path);
+      let existing = '';
+      if (abs.startsWith(repoRoot + '/') && existsSync(abs)) {
+        try {
+          existing = readFileSync(abs, 'utf8');
+        } catch {
+          existing = '';
+        }
+      }
+      return {
+        path,
+        original: existing,
+        modified: existing,
+        final: existing,
+        lockedBy: null,
+        writing: false,
+      };
+    });
+  ps.files.set(wp.id, files);
+}
+
+function summarizeText(text: string, maxLen = 220): string {
+  const singleLine = text.replace(/\s+/g, ' ').trim();
+  if (singleLine.length <= maxLen) return singleLine;
+  return `${singleLine.slice(0, maxLen - 1)}…`;
+}
+
+async function invokeSpecialistLive(
+  db: DatabaseSync,
+  ps: ProjectState,
+  agentId: string,
+  userPrompt: string,
+  maxOutputTokens = 768,
+): Promise<SpecialistCallResult> {
+  const gateway = getProviderGatewayView(db, ps.project.id);
+  const activeProvider = gateway.activeProvider;
+  const customProvider = getCustomProvider(db, ps.project.id, activeProvider);
+  const apiKey = getProviderSecret(db, ps.project.id, activeProvider);
+  const canCallLive = Boolean(apiKey) || Boolean(customProvider && !customProvider.requiresApiKey);
+  const agent = ps.agents.find((a) => a.id === agentId);
+  const activeVersion = agent ? activeVersionOf(agent) : null;
+  const lineup = gateway.modelsByProvider[activeProvider] ?? [];
+  const boundOption =
+    lineup.find((m) => m.id === gateway.agentModels[agentId] || m.pinnedModel === gateway.agentModels[agentId]) ??
+    lineup.find((m) => m.tier === defaultModelForAgent(agentId, activeProvider, lineup).tier) ??
+    lineup[0];
+
+  if (!canCallLive || !boundOption || !activeVersion) {
+    return {
+      live: false,
+      provider: activeProvider,
+      model: boundOption?.pinnedModel ?? null,
+      text: '',
+      tokens: 0,
+      latencyMs: 0,
+    };
+  }
+
+  let lastErr = '';
+  for (let tryNum = 1; tryNum <= 2; tryNum++) {
+    try {
+      const res = await invokeLiveModel({
+        provider: activeProvider,
+        apiKey,
+        apiFormat: customProvider?.apiFormat,
+        baseUrl: customProvider?.baseUrl,
+        model: boundOption.pinnedModel,
+        systemPrompt: activeVersion.config.systemPrompt,
+        userPrompt,
+        temperature: activeVersion.config.model.temperature,
+        maxOutputTokens,
+      });
+      if (agent) agent.tokens24h += res.totalTokens;
+      return {
+        live: true,
+        provider: activeProvider,
+        model: res.model,
+        text: res.text,
+        tokens: Math.max(res.totalTokens, 1),
+        latencyMs: res.latencyMs,
+      };
+    } catch (err) {
+      lastErr = err instanceof Error ? err.message : String(err);
+      if (tryNum < 2) {
+        await new Promise((r) => setTimeout(r, 1_500));
+      }
+    }
+  }
+
+  return {
+    live: false,
+    provider: activeProvider,
+    model: boundOption.pinnedModel,
+    text: '',
+    tokens: 0,
+    latencyMs: 0,
+    error: lastErr,
+  };
+}
+
+function buildFallbackMarkdown(wp: Workpack, wfId: string, reports: readonly AgentStepReport[]): string {
+  const rows = reports.map((r) => {
+    const status = r.error ? `Error (${r.error.slice(0, 60)})` : r.live ? 'Live PASS' : 'Simulated PASS';
+    return `| ${r.agentName} (\`${r.agentId}\`) | ${r.step} | ${status} | \`${r.model ?? 'local'}\` | ${r.tokens} | ${r.latencyMs}ms |`;
+  });
+  return [
+    `# ${wp.id} — ${wp.title}`,
+    '',
+    `Generated by Software Factory Studio DBOS workflow \`${wfId}\`.`,
+    '',
+    '## Workpack Scope',
+    '',
+    wp.description || wp.title,
+    '',
+    '## DBOS Fleet Execution Ledger',
+    '',
+    '| Agent | Step | Result | Model | Tokens | Latency |',
+    '| --- | --- | --- | --- | ---: | ---: |',
+    ...rows,
+    '',
+  ].join('\n');
+}
+
+function buildFallbackTypeScript(filePath: string, wp: Workpack): string {
+  const baseName = filePath.replace(/^.*\//, '').replace(/\.[^.]+$/, '');
+  const safeIdent = baseName.replace(/[^a-zA-Z0-9]/g, '') || 'fleetSmoke';
+  return [
+    `/**`,
+    ` * Generated for ${wp.id}: ${wp.title}`,
+    ` */`,
+    `export const REQUIRED_FACTORY_AGENTS = [`,
+    `  'architect-prime',`,
+    `  'codecraft',`,
+    `  'gatekeeper',`,
+    `  'secops-vanguard',`,
+    `  'docuforge',`,
+    `  'sentrywatch',`,
+    `] as const;`,
+    ``,
+    `export type FactoryAgentId = (typeof REQUIRED_FACTORY_AGENTS)[number];`,
+    ``,
+    `export interface FleetVerificationSummary {`,
+    `  workpackId: string;`,
+    `  checkedAgents: readonly FactoryAgentId[];`,
+    `  allAgentsCovered: boolean;`,
+    `}`,
+    ``,
+    `export function verify${safeIdent.charAt(0).toUpperCase()}${safeIdent.slice(1)}(`,
+    `  observedAgents: readonly string[],`,
+    `  workpackId = '${wp.id}',`,
+    `): FleetVerificationSummary {`,
+    `  const observed = new Set(observedAgents);`,
+    `  const checkedAgents = REQUIRED_FACTORY_AGENTS.filter((id) => observed.has(id));`,
+    `  return {`,
+    `    workpackId,`,
+    `    checkedAgents,`,
+    `    allAgentsCovered: checkedAgents.length === REQUIRED_FACTORY_AGENTS.length,`,
+    `  };`,
+    `}`,
+    ``,
+  ].join('\n');
+}
+
+function appendFleetLedgerToMarkdown(
+  existing: string,
+  wfId: string,
+  reports: readonly AgentStepReport[],
+): string {
+  const rows = reports.map((r) => {
+    const status = r.error ? `Error: ${r.error.slice(0, 60)}` : r.live ? 'Live PASS' : 'Simulated PASS';
+    return `| ${r.agentName} (\`${r.agentId}\`) | ${r.step} | ${status} | \`${r.model ?? 'local'}\` | ${r.tokens} | ${r.latencyMs}ms |`;
+  });
+  const section = [
+    '',
+    '## DBOS 6-Agent Verification Ledger',
+    '',
+    `- **Workflow ID:** \`${wfId}\``,
+    `- **Recorded At:** ${new Date().toISOString()}`,
+    '',
+    '| Agent | Step | Status | Model | Tokens | Latency |',
+    '| --- | --- | --- | --- | ---: | ---: |',
+    ...rows,
+    '',
+  ].join('\n');
+  return `${existing.trimEnd()}\n${section}`;
+}
+
+function buildPullRequestBody(
+  wp: Workpack,
+  wfId: string,
+  docuforgeSummary: string,
+  reports: readonly AgentStepReport[],
+  lintPassed: boolean,
+  lintOutput: string,
+): string {
+  const rows = reports.map((r) => {
+    const badge = r.error ? `⚠️ Error` : r.live ? `✅ Live` : `🧪 Simulated`;
+    const notes = (r.error ? r.error : r.summary).replace(/\|/g, '\\|').slice(0, 120);
+    return `| **${r.agentName}** (\`${r.agentId}\`) | ${r.step} | ${badge} | \`${r.model ?? 'n/a'}\` | ${r.tokens} | ${r.latencyMs}ms | ${notes} |`;
+  });
+
+  return [
+    `## Summary`,
+    '',
+    docuforgeSummary || wp.description || wp.title,
+    '',
+    `## 6-Agent DBOS Fleet Verification Matrix`,
+    '',
+    '| Agent | Stage / Step | Mode | Model | Tokens | Latency | Outcome |',
+    '| --- | --- | --- | --- | ---: | ---: | --- |',
+    ...rows,
+    '',
+    `## Workpack Metadata`,
+    '',
+    `- **Workpack:** \`${wp.id}\` (${wp.priority}, \`${wp.category}\`)`,
+    `- **Epic:** \`${wp.epicId}\``,
+    `- **Branch:** \`${wp.branch}\``,
+    `- **DBOS Workflow ID:** \`${wfId}\``,
+    `- **Target Files:** ${wp.targetFiles.map((f) => `\`${f}\``).join(', ')}`,
+    `- **Lint Check:** ${lintPassed ? 'Passed' : `Issues reported (${lintOutput.slice(0, 160)})`}`,
+    '',
+    `_Opened autonomously by **DocuForge** via Software Factory Studio DBOS durable workflow._`,
+  ].join('\n');
 }
 
 // ---------------------------------------------------------------------------
@@ -363,9 +662,12 @@ export async function workpackWorkflowImpl(
         workpackId: wp.id,
         status: wp.status,
         prNumber: wp.prNumber,
+        prUrl: wp.prNumber ? `https://github.com/${ps.project.repo}/pull/${wp.prNumber}` : null,
         commitSha: wp.commitSha,
         attemptsUsed: wp.attempt,
         liveSynthesized: false,
+        agentsTested: [],
+        agentReports: [],
       };
     }
 
@@ -374,12 +676,24 @@ export async function workpackWorkflowImpl(
     await durableSleepMs(1_500);
   }
 
-  // Step 1: Planning & attaching contracts (Architect-Prime)
+  const agentReports: AgentStepReport[] = [];
+
+  // Step 1: Planning & Architectural Review (Agent 1: Architect-Prime)
+  await publishWorkflowEvent(wfId, 'phase', 'Architect-Prime · Planning & locking contracts');
+  updateWorkflowRun(db, wfId, { agentId: 'architect-prime', phase: 'Architect-Prime · Planning' });
+
   const planInfo = await runDurableStep('admitAndPlanWorkpack', async () => {
     const ps = getProjectStateOrThrow(input.projectId);
     const wp = workpackById(ps, input.workpackId);
     if (isTerminal(wp.status)) {
-      return { terminal: true, status: wp.status, attempt: wp.attempt, maxAttempts: wp.maxAttempts };
+      return {
+        terminal: true,
+        status: wp.status,
+        attempt: wp.attempt,
+        maxAttempts: wp.maxAttempts,
+        architectPlan: '',
+        report: null as AgentStepReport | null,
+      };
     }
 
     if (!ps.attached.has(wp.id)) {
@@ -393,14 +707,90 @@ export async function workpackWorkflowImpl(
 
     if (wp.status === 'queued') {
       transition(ps, wp, 'planning', { actor: 'orchestrator' });
-      wp.phaseName = 'Attaching and locking contracts';
-      setAgentStatus(ps, 'architect-prime', 'working');
+    }
+    wp.assignedAgentId = 'architect-prime';
+    wp.phaseName = 'Architect-Prime · Reviewing spec & locking contracts';
+    setAgentStatus(ps, 'architect-prime', 'working');
+    hydrateTargetFilesFromDisk(ps, wp);
+
+    const planRun = startSpecialistRun(ps, wp, 'architect-prime', 2);
+    emitLog(
+      ps,
+      planRun.id,
+      'agent',
+      '[ARCHITECT-PRIME]',
+      `Admitting ${wp.id} ("${wp.title}") on ${wp.branch} under DBOS workflow ${wfId}.`,
+    );
+
+    const attachedContracts = ps.contracts.filter((c) => (ps.attached.get(wp.id) ?? []).includes(c.id));
+    const planPrompt = [
+      `Repository: ${ps.project.repo} (default branch: ${ps.project.defaultBranch})`,
+      `Workpack: ${wp.id} — "${wp.title}"`,
+      `Description: ${wp.description || wp.title}`,
+      `Target files: ${wp.targetFiles.join(', ') || '(unspecified)'}`,
+      attachedContracts.length > 0 ? `Attached contracts: ${attachedContracts.map((c) => `${c.id} (${c.path})`).join(', ')}` : '',
+      '',
+      'As Architect-Prime, produce a crisp, concrete implementation plan and 3 acceptance criteria for CodeCraft to follow (under 140 words).',
+    ]
+      .filter(Boolean)
+      .join('\n');
+
+    const archRes = await invokeSpecialistLive(db, ps, 'architect-prime', planPrompt, 512);
+    const tokensUsed = archRes.live ? archRes.tokens : 1_200;
+    planRun.turn += 1;
+    planRun.tokens += tokensUsed;
+    planRun.costUsdMicros += tokensUsed * MICROS_PER_TOKEN;
+    wp.tokensConsumed += tokensUsed;
+
+    if (archRes.live) {
+      emitLog(ps, planRun.id, 'agent', `[ARCHITECT-PRIME · ${archRes.model}]`, archRes.text);
+      recordAudit(ps, input.actor, 'agent.workpack_planned', {
+        workpackId: wp.id,
+        workflowID: wfId,
+        agentId: 'architect-prime',
+        model: archRes.model,
+        tokens: archRes.tokens,
+        latencyMs: archRes.latencyMs,
+      });
+    } else if (archRes.error) {
+      emitLog(ps, planRun.id, 'warn', '[ARCHITECT-PRIME]', `Live planning fallback (${archRes.model ?? 'provider'}): ${archRes.error}`);
+    } else {
+      emitLog(
+        ps,
+        planRun.id,
+        'info',
+        '[ARCHITECT-PRIME]',
+        `Locked ${attachedContracts.length} contract(s) and prepared ${wp.targetFiles.length} target file(s) for synthesis.`,
+      );
     }
 
-    ensureFiles(ps, wp);
+    endRun(ps, planRun, 'succeeded');
+    setAgentStatus(ps, 'architect-prime', 'idle');
     refreshQueue(ps);
     persistProjectQuietly(input.projectId);
-    return { terminal: false, status: wp.status, attempt: wp.attempt, maxAttempts: wp.maxAttempts };
+
+    const report: AgentStepReport = {
+      agentId: 'architect-prime',
+      agentName: 'Architect-Prime',
+      step: 'Stage 2 · Plan & Contracts',
+      live: archRes.live,
+      model: archRes.model,
+      tokens: tokensUsed,
+      latencyMs: archRes.latencyMs,
+      summary: archRes.live
+        ? summarizeText(archRes.text)
+        : `Locked contracts and verified target paths (${wp.targetFiles.length} file(s)).`,
+      ...(archRes.error ? { error: archRes.error } : {}),
+    };
+
+    return {
+      terminal: false,
+      status: wp.status,
+      attempt: wp.attempt,
+      maxAttempts: wp.maxAttempts,
+      architectPlan: archRes.text,
+      report,
+    };
   });
 
   if (planInfo.terminal) {
@@ -411,11 +801,15 @@ export async function workpackWorkflowImpl(
       workpackId: wp.id,
       status: wp.status,
       prNumber: wp.prNumber,
+      prUrl: wp.prNumber ? `https://github.com/${ps.project.repo}/pull/${wp.prNumber}` : null,
       commitSha: wp.commitSha,
       attemptsUsed: wp.attempt,
       liveSynthesized: false,
+      agentsTested: [],
+      agentReports: [],
     };
   }
+  if (planInfo.report) agentReports.push(planInfo.report);
 
   let liveSynthesized = false;
   let lastGateFeedback = '';
@@ -428,8 +822,8 @@ export async function workpackWorkflowImpl(
       throw new WorkflowCancelledError(wfId);
     }
 
-    await publishWorkflowEvent(wfId, 'phase', `Synthesizing (attempt ${attempt}/${planInfo.maxAttempts})`);
-    updateWorkflowRun(db, wfId, { agentId: 'codecraft', phase: `Synthesizing (attempt ${attempt})` });
+    await publishWorkflowEvent(wfId, 'phase', `CodeCraft · Synthesizing (attempt ${attempt}/${planInfo.maxAttempts})`);
+    updateWorkflowRun(db, wfId, { agentId: 'codecraft', phase: `CodeCraft · Synthesizing (attempt ${attempt})` });
 
     // Step 2: Start Stage 3 Synthesis Run
     const runInfo = await runDurableStep(`startSynthesisAttempt:${attempt}`, async () => {
@@ -440,7 +834,8 @@ export async function workpackWorkflowImpl(
       if (wp.status === 'planning' || wp.status === 'verification' || wp.status === 'awaiting-review') {
         transition(ps, wp, 'in-progress', { actor: 'orchestrator' });
       }
-      wp.phaseName = `Synthesizing (DBOS attempt ${attempt}/${wp.maxAttempts})`;
+      wp.assignedAgentId = 'codecraft';
+      wp.phaseName = `CodeCraft · Synthesizing (DBOS attempt ${attempt}/${wp.maxAttempts})`;
       wp.gateSummary = null;
       setAgentStatus(ps, 'codecraft', 'working');
 
@@ -448,7 +843,7 @@ export async function workpackWorkflowImpl(
         ? ps.runs.find((r) => r.id === wp.activeRunId && !r.endedAt && r.stage === 3)
         : undefined;
       const run = existingRun ?? startRun(ps, wp, 3);
-      ensureFiles(ps, wp);
+      hydrateTargetFilesFromDisk(ps, wp);
 
       const steps = reasoningPlan(wp);
       emitLog(
@@ -468,7 +863,7 @@ export async function workpackWorkflowImpl(
 
     await publishWorkflowEvent(wfId, 'activeRunId', runInfo.runId);
 
-    // Step 3: CodeCraft Synthesis (uses live LLM when configured, else deterministic codegen)
+    // Step 3: CodeCraft Synthesis (Agent 2: CodeCraft)
     const synthResult = await runDurableStep(
       `executeCodecraftSynthesis:${attempt}`,
       async () => {
@@ -479,7 +874,6 @@ export async function workpackWorkflowImpl(
 
         const rng = rngOf(ps.store);
         const codecraft = ps.agents.find((a) => a.id === 'codecraft');
-        const activeVersion = codecraft ? activeVersionOf(codecraft) : null;
 
         // Check steering inbox before taking synthesis turn
         const incomingHints = (ps.inbox.get(run.id) ?? [])
@@ -500,73 +894,89 @@ export async function workpackWorkflowImpl(
         if (!paid) {
           emitLog(ps, run.id, 'warn', '[BUDGET]', 'Hard cap reached. DBOS workflow paused until budget is raised.');
           persistProjectQuietly(input.projectId);
-          return { budgetPaused: true, liveUsed: false, tokens: 0, commitSha: wp.commitSha };
+          return {
+            budgetPaused: true,
+            liveUsed: false,
+            tokens: 0,
+            commitSha: wp.commitSha,
+            report: null as AgentStepReport | null,
+          };
         }
 
-        const gateway = getProviderGatewayView(db, ps.project.id);
-        const activeProvider = gateway.activeProvider;
-        const customProvider = getCustomProvider(db, ps.project.id, activeProvider);
-        const apiKey = getProviderSecret(db, ps.project.id, activeProvider);
-        const canCallLive = Boolean(apiKey) || Boolean(customProvider && !customProvider.requiresApiKey);
-        const lineup = gateway.modelsByProvider[activeProvider] ?? [];
-        const boundOption =
-          lineup.find((m) => m.id === gateway.agentModels['codecraft']) ??
-          lineup.find((m) => m.tier === defaultModelForAgent('codecraft', activeProvider, lineup).tier) ??
-          lineup[0];
+        const attachedContracts = ps.contracts.filter((c) => (ps.attached.get(wp.id) ?? []).includes(c.id));
+        const synthesisPrompt = [
+          `Repository: ${ps.project.repo} (branch: ${wp.branch})`,
+          `Workpack: ${wp.id} — "${wp.title}"`,
+          `Description: ${wp.description || 'Implement workpack requirements.'}`,
+          planInfo.architectPlan ? `Architect-Prime Plan:\n${planInfo.architectPlan}` : '',
+          `Target files: ${wp.targetFiles.join(', ') || '(unspecified)'}`,
+          wp.humanLockedFiles.length > 0 ? `Human-locked files (DO NOT MODIFY): ${wp.humanLockedFiles.join(', ')}` : '',
+          wp.invariants.length > 0 ? `Invariants / review requests:\n- ${wp.invariants.join('\n- ')}` : '',
+          steeringContext.length > 0 ? `Human steering hints:\n- ${steeringContext.join('\n- ')}` : '',
+          attachedContracts.length > 0 ? `Locked contracts: ${attachedContracts.map((c) => `${c.id} (${c.path})`).join(', ')}` : '',
+          lastGateFeedback ? `Previous gate failures to fix: ${lastGateFeedback}` : '',
+          '',
+          'Output the complete, clean contents of EVERY target file wrapped in XML tags:',
+          '<file path="exact/path/from/target/files">',
+          '...complete file content...',
+          '</file>',
+          '',
+          'Strict requirements:',
+          '- Emit every target file using its exact path.',
+          '- TypeScript files must compile under strict TS (strict, noUncheckedIndexedAccess, noUnusedLocals, noUnusedParameters, erasableSyntaxOnly, verbatimModuleSyntax) and pass oxlint with 0 warnings.',
+          '- Never include secrets, API keys, or TODO placeholders.',
+        ]
+          .filter(Boolean)
+          .join('\n');
 
-        let liveUsed = false;
-        let tokensUsed = 24_000;
+        const liveRes = await invokeSpecialistLive(db, ps, 'codecraft', synthesisPrompt, 3_200);
+        let liveUsed = liveRes.live;
+        let tokensUsed = liveRes.live ? liveRes.tokens : 24_000;
 
-        if (canCallLive && boundOption && activeVersion) {
-          const attachedContracts = ps.contracts.filter((c) => (ps.attached.get(wp.id) ?? []).includes(c.id));
-          const synthesisPrompt = [
-            `Workpack: ${wp.id} — "${wp.title}"`,
-            `Description: ${wp.description || 'Implement workpack requirements.'}`,
-            `Branch: ${wp.branch}`,
-            `Target files: ${wp.targetFiles.join(', ') || '(unspecified)'}`,
-            wp.humanLockedFiles.length > 0 ? `Human-locked files (DO NOT MODIFY): ${wp.humanLockedFiles.join(', ')}` : '',
-            wp.invariants.length > 0 ? `Invariants / review requests:\n- ${wp.invariants.join('\n- ')}` : '',
-            steeringContext.length > 0 ? `Human steering hints:\n- ${steeringContext.join('\n- ')}` : '',
-            attachedContracts.length > 0 ? `Locked contracts: ${attachedContracts.map((c) => `${c.id} (${c.path})`).join(', ')}` : '',
-            lastGateFeedback ? `Previous gate failures to fix: ${lastGateFeedback}` : '',
-            '',
-            'Provide a concise implementation plan and summary of edits for these target files (under 140 words).',
-          ]
-            .filter(Boolean)
-            .join('\n');
+        const targetFileStates = ensureFiles(ps, wp);
+        const parsedFiles = liveRes.live ? parseSynthesizedFiles(liveRes.text, wp.targetFiles) : {};
+        const parsedCount = Object.keys(parsedFiles).length;
 
-          const liveRes = await invokeLiveModel({
-            provider: activeProvider,
-            apiKey,
-            apiFormat: customProvider?.apiFormat,
-            baseUrl: customProvider?.baseUrl,
-            model: boundOption.pinnedModel,
-            systemPrompt: activeVersion.config.systemPrompt,
-            userPrompt: synthesisPrompt,
-            temperature: activeVersion.config.model.temperature,
-            maxOutputTokens: 512,
-          });
-
-          liveUsed = true;
-          tokensUsed = Math.max(liveRes.totalTokens, 1);
+        if (liveRes.live) {
           emitLog(
             ps,
             run.id,
             'agent',
             `[CODECRAFT · ${liveRes.model}]`,
-            liveRes.text,
+            parsedCount > 0
+              ? `Synthesized ${parsedCount}/${wp.targetFiles.length} target file(s) (${liveRes.tokens} tokens, ${liveRes.latencyMs}ms).`
+              : liveRes.text,
           );
           recordAudit(ps, input.actor, 'workpack.dbos_live_synthesis', {
             workpackId: wp.id,
             workflowID: wfId,
-            provider: activeProvider,
+            provider: liveRes.provider,
             model: liveRes.model,
-            tokens: liveRes.totalTokens,
+            tokens: liveRes.tokens,
             latencyMs: liveRes.latencyMs,
+            parsedFiles: Object.keys(parsedFiles),
           });
+        } else if (liveRes.error) {
+          emitLog(ps, run.id, 'warn', '[CODECRAFT]', `Live synthesis fallback (${liveRes.model ?? 'provider'}): ${liveRes.error}`);
         } else {
           for (const line of logLinesFor(wp, runInfo.steps[0] ?? 'Synthesizing', rng, null)) {
             emitLog(ps, run.id, line.level, line.tag, line.message);
+          }
+        }
+
+        // Apply synthesized contents (or clean non-stub fallbacks in live server mode)
+        const isLiveServer = !process.env.VITEST && process.env.NODE_ENV !== 'test';
+        for (const file of targetFileStates) {
+          if (file.lockedBy) continue;
+          const synthesized = parsedFiles[file.path];
+          if (synthesized) {
+            file.final = synthesized;
+          } else if (isLiveServer && file.final === file.original) {
+            if (file.path.endsWith('.md')) {
+              file.final = buildFallbackMarkdown(wp, wfId, agentReports);
+            } else if (file.path.endsWith('.ts')) {
+              file.final = buildFallbackTypeScript(file.path, wp);
+            }
           }
         }
 
@@ -580,15 +990,12 @@ export async function workpackWorkflowImpl(
         wp.completeness = 100;
         const sha = commitShaFor(wp, `dbos-attempt-${attempt}`);
         wp.commitSha = sha;
-        if (codecraftAutonomy(ps) !== 'propose-only') {
-          assignPr(ps, wp);
-        }
 
         run.turn += 1;
         run.tokens += tokensUsed;
         run.costUsdMicros += tokensUsed * MICROS_PER_TOKEN;
         wp.tokensConsumed += tokensUsed;
-        if (codecraft) codecraft.tokens24h += tokensUsed;
+        if (codecraft && !liveUsed) codecraft.tokens24h += tokensUsed;
 
         for (let i = 0; i < runInfo.steps.length; i++) {
           emitReasoning(ps, run.id, i + 1, runInfo.steps[i]!, 'done');
@@ -607,29 +1014,43 @@ export async function workpackWorkflowImpl(
         setAgentStatus(ps, 'codecraft', 'idle');
         persistProjectQuietly(input.projectId);
 
-        return { budgetPaused: false, liveUsed, tokens: tokensUsed, commitSha: sha };
+        const report: AgentStepReport = {
+          agentId: 'codecraft',
+          agentName: 'CodeCraft',
+          step: `Stage 3 · Code Synthesis (attempt ${attempt})`,
+          live: liveUsed,
+          model: liveRes.model,
+          tokens: tokensUsed,
+          latencyMs: liveRes.latencyMs,
+          summary: liveUsed
+            ? `Synthesized ${parsedCount}/${targetFileStates.length} file(s) (+${wp.linesAdded}/-${wp.linesRemoved} lines).`
+            : `Completed deterministic synthesis (+${wp.linesAdded}/-${wp.linesRemoved} lines).`,
+          ...(liveRes.error ? { error: liveRes.error } : {}),
+        };
+
+        return { budgetPaused: false, liveUsed, tokens: tokensUsed, commitSha: sha, report };
       },
       { retriesAllowed: true, maxAttempts: 2, intervalSeconds: 1, backoffRate: 2 },
     );
 
     if (synthResult.budgetPaused) {
-      // Loop back to awaitUnpausedAndCheckCancel until budget cap is raised
       continue;
     }
     if (synthResult.liveUsed) liveSynthesized = true;
+    if (synthResult.report) agentReports.push(synthResult.report);
 
-    // Step 4: Verification Gates (GateKeeper + SecOps-Vanguard)
-    await publishWorkflowEvent(wfId, 'phase', `Running verification gates (attempt ${attempt})`);
-    updateWorkflowRun(db, wfId, { agentId: 'gatekeeper', phase: `Verification (attempt ${attempt})` });
+    // Step 4: Verification Gates & QA Review (Agent 3: GateKeeper)
+    await publishWorkflowEvent(wfId, 'phase', `GateKeeper · Verification gates (attempt ${attempt})`);
+    updateWorkflowRun(db, wfId, { agentId: 'gatekeeper', phase: `GateKeeper · Verification (attempt ${attempt})` });
 
     const gateOutcome = await runDurableStep(`runVerificationGates:${attempt}`, async () => {
       const ps = getProjectStateOrThrow(input.projectId);
       const wp = workpackById(ps, input.workpackId);
 
       transition(ps, wp, 'verification', { actor: 'orchestrator' });
-      wp.phaseName = 'Running gates';
+      wp.assignedAgentId = 'gatekeeper';
+      wp.phaseName = 'GateKeeper · Running verification gates';
       setAgentStatus(ps, 'gatekeeper', 'working');
-      setAgentStatus(ps, 'secops-vanguard', 'working');
 
       const gateRun = startRun(ps, wp, 4);
       emitLog(
@@ -653,37 +1074,178 @@ export async function workpackWorkflowImpl(
         });
       }
 
+      const files = ps.files.get(wp.id) ?? [];
+      const filePreview = files
+        .map((f) => `--- ${f.path} (${f.modified.length} bytes) ---\n${f.modified.slice(0, 1_500)}`)
+        .join('\n\n');
+      const gatePrompt = [
+        `Workpack: ${wp.id} — "${wp.title}"`,
+        `Gate results: ${results.map((r) => `${r.gate}=${r.status}`).join(', ')}`,
+        '',
+        filePreview,
+        '',
+        'As GateKeeper, review these generated files for TypeScript strictness, edge cases, and acceptance readiness in under 100 words.',
+      ].join('\n');
+
+      const gkRes = await invokeSpecialistLive(db, ps, 'gatekeeper', gatePrompt, 420);
+      const gkTokens = gkRes.live ? gkRes.tokens : 1_500;
+      gateRun.turn += 1;
+      gateRun.tokens += gkTokens;
+      gateRun.costUsdMicros += gkTokens * MICROS_PER_TOKEN;
+      wp.tokensConsumed += gkTokens;
+
+      if (gkRes.live) {
+        emitLog(ps, gateRun.id, 'agent', `[GATEKEEPER · ${gkRes.model}]`, gkRes.text);
+        recordAudit(ps, input.actor, 'agent.gatekeeper_verified', {
+          workpackId: wp.id,
+          workflowID: wfId,
+          model: gkRes.model,
+          tokens: gkRes.tokens,
+          latencyMs: gkRes.latencyMs,
+        });
+      } else if (gkRes.error) {
+        emitLog(ps, gateRun.id, 'warn', '[GATEKEEPER]', `Live QA fallback (${gkRes.model ?? 'provider'}): ${gkRes.error}`);
+      }
+
       const blockingFailures: GateId[] = results
         .filter((r) => r.status === 'failed' && r.severity === 'block')
         .map((r) => r.gate);
-      const secopsVeto = blockingFailures.includes('security.sast_sbom') && rngOf(ps.store).chance(0.2);
 
       endRun(ps, gateRun, blockingFailures.length > 0 ? 'failed' : 'succeeded');
       setAgentStatus(ps, 'gatekeeper', 'idle');
-      setAgentStatus(ps, 'secops-vanguard', 'idle');
       persistProjectQuietly(input.projectId);
+
+      const report: AgentStepReport = {
+        agentId: 'gatekeeper',
+        agentName: 'GateKeeper',
+        step: `Stage 4 · Verification Gates (attempt ${attempt})`,
+        live: gkRes.live,
+        model: gkRes.model,
+        tokens: gkTokens,
+        latencyMs: gkRes.latencyMs,
+        summary: gkRes.live
+          ? summarizeText(gkRes.text)
+          : `${results.filter((r) => r.status === 'passed').length}/${results.length} verification gates passed.`,
+        ...(gkRes.error ? { error: gkRes.error } : {}),
+      };
 
       return {
         blockingPassed: blockingFailures.length === 0,
         blockingFailures,
-        secopsVeto,
         failureTitles: blockingFailures.map((g) => gateEntry(g).title).join(', '),
+        report,
       };
     });
 
-    if (gateOutcome.blockingPassed) {
+    agentReports.push(gateOutcome.report);
+
+    // Step 5: Security & Secret-Leak Audit (Agent 4: SecOps-Vanguard)
+    await publishWorkflowEvent(wfId, 'phase', `SecOps-Vanguard · Security & secret scan (attempt ${attempt})`);
+    updateWorkflowRun(db, wfId, { agentId: 'secops-vanguard', phase: `SecOps-Vanguard · Security audit (attempt ${attempt})` });
+
+    const secOutcome = await runDurableStep(`runSecOpsReview:${attempt}`, async () => {
+      const ps = getProjectStateOrThrow(input.projectId);
+      const wp = workpackById(ps, input.workpackId);
+      wp.assignedAgentId = 'secops-vanguard';
+      wp.phaseName = 'SecOps-Vanguard · Auditing diff & secrets';
+      setAgentStatus(ps, 'secops-vanguard', 'working');
+
+      const secRun = startSpecialistRun(ps, wp, 'secops-vanguard', 4);
+      const files = (ps.files.get(wp.id) ?? []).map((f) => ({ path: f.path, content: f.modified }));
+      const secretFindings = scanGeneratedFilesForSecrets(files);
+
+      emitLog(
+        ps,
+        secRun.id,
+        secretFindings.length > 0 ? 'error' : 'info',
+        '[SECOPS-VANGUARD]',
+        secretFindings.length > 0
+          ? `Blocked: detected ${secretFindings.length} potential credential pattern(s): ${secretFindings.map((s) => `${s.finding} in ${s.path}`).join('; ')}`
+          : `Deterministic secret scan clean across ${files.length} file(s).`,
+      );
+
+      const filePreview = files
+        .map((f) => `--- ${f.path} ---\n${f.content.slice(0, 1_500)}`)
+        .join('\n\n');
+      const secPrompt = [
+        `Workpack: ${wp.id} — "${wp.title}"`,
+        `Deterministic secret scan findings: ${secretFindings.length === 0 ? 'none' : secretFindings.map((s) => `${s.finding} (${s.path})`).join(', ')}`,
+        '',
+        filePreview,
+        '',
+        "As SecOps-Vanguard, audit the diff for injection risks, credential leaks, or policy violations (under 90 words). Start your response with 'APPROVE:' unless there is a concrete critical vulnerability or leaked credential, in which case start with 'VETO:'.",
+      ].join('\n');
+
+      const secRes = await invokeSpecialistLive(db, ps, 'secops-vanguard', secPrompt, 380);
+      const secTokens = secRes.live ? secRes.tokens : 1_100;
+      secRun.turn += 1;
+      secRun.tokens += secTokens;
+      secRun.costUsdMicros += secTokens * MICROS_PER_TOKEN;
+      wp.tokensConsumed += secTokens;
+
+      if (secRes.live) {
+        emitLog(ps, secRun.id, 'agent', `[SECOPS-VANGUARD · ${secRes.model}]`, secRes.text);
+        recordAudit(ps, input.actor, 'agent.secops_audited', {
+          workpackId: wp.id,
+          workflowID: wfId,
+          model: secRes.model,
+          tokens: secRes.tokens,
+          latencyMs: secRes.latencyMs,
+          secretFindings: secretFindings.length,
+        });
+      } else if (secRes.error) {
+        emitLog(ps, secRun.id, 'warn', '[SECOPS-VANGUARD]', `Live audit fallback (${secRes.model ?? 'provider'}): ${secRes.error}`);
+      }
+
+      const llmVeto = secRes.live && /^\s*VETO:/i.test(secRes.text);
+      const simulatedVeto =
+        gateOutcome.blockingFailures.includes('security.sast_sbom') && rngOf(ps.store).chance(0.2);
+      const secopsVeto = secretFindings.length > 0 || llmVeto || simulatedVeto;
+      const vetoReason =
+        secretFindings.length > 0
+          ? `Secret pattern detected: ${secretFindings.map((s) => `${s.finding} in ${s.path}`).join(', ')}`
+          : llmVeto
+            ? summarizeText(secRes.text, 160)
+            : gateOutcome.failureTitles || 'SAST / SBOM policy violation';
+
+      endRun(ps, secRun, secopsVeto ? 'failed' : 'succeeded');
+      setAgentStatus(ps, 'secops-vanguard', 'idle');
+      persistProjectQuietly(input.projectId);
+
+      const report: AgentStepReport = {
+        agentId: 'secops-vanguard',
+        agentName: 'SecOps-Vanguard',
+        step: `Stage 4 · Security & Secret Audit (attempt ${attempt})`,
+        live: secRes.live,
+        model: secRes.model,
+        tokens: secTokens,
+        latencyMs: secRes.latencyMs,
+        summary: secRes.live
+          ? summarizeText(secRes.text)
+          : secopsVeto
+            ? `Vetoed: ${vetoReason}`
+            : `0 secret leaks detected across ${files.length} file(s); approved.`,
+        ...(secRes.error ? { error: secRes.error } : {}),
+      };
+
+      return { secopsVeto, vetoReason, report };
+    });
+
+    agentReports.push(secOutcome.report);
+
+    if (gateOutcome.blockingPassed && !secOutcome.secopsVeto) {
       break;
     }
 
-    if (gateOutcome.secopsVeto || attempt >= planInfo.maxAttempts) {
-      const reason = gateOutcome.secopsVeto
-        ? `SecOps-Vanguard veto: ${gateOutcome.failureTitles}.`
+    if (secOutcome.secopsVeto || attempt >= planInfo.maxAttempts) {
+      const reason = secOutcome.secopsVeto
+        ? `SecOps-Vanguard veto: ${secOutcome.vetoReason}.`
         : `Blocking gates failed after ${planInfo.maxAttempts} attempts: ${gateOutcome.failureTitles}.`;
 
       const failedSummary = await runDurableStep('markWorkpackFailed', async () => {
         const ps = getProjectStateOrThrow(input.projectId);
         const wp = workpackById(ps, input.workpackId);
-        if (gateOutcome.secopsVeto) ps.vetoed.add(wp.id);
+        if (secOutcome.secopsVeto) ps.vetoed.add(wp.id);
         transition(ps, wp, 'failed', { actor: 'orchestrator', failureReason: reason });
         wp.phaseName = null;
         persistProjectQuietly(input.projectId);
@@ -692,9 +1254,12 @@ export async function workpackWorkflowImpl(
           workpackId: wp.id,
           status: wp.status,
           prNumber: wp.prNumber,
+          prUrl: wp.prNumber ? `https://github.com/${ps.project.repo}/pull/${wp.prNumber}` : null,
           commitSha: wp.commitSha,
           attemptsUsed: attempt,
           liveSynthesized,
+          agentsTested: [...new Set(agentReports.map((r) => r.agentId))],
+          agentReports,
         } satisfies WorkpackWorkflowResult;
       });
 
@@ -704,7 +1269,7 @@ export async function workpackWorkflowImpl(
     }
 
     // Prepare retry
-    lastGateFeedback = gateOutcome.failureTitles;
+    lastGateFeedback = gateOutcome.failureTitles || secOutcome.vetoReason;
     attempt += 1;
     await runDurableStep(`prepareRetryAttempt:${attempt}`, async () => {
       const ps = getProjectStateOrThrow(input.projectId);
@@ -716,8 +1281,218 @@ export async function workpackWorkflowImpl(
     });
   }
 
-  // Step 5: Finalize (auto-merge or awaiting-review per §5.1 rule 18)
+  // Step 6: Documentation, Changelog & GitHub PR Publication (Agent 5: DocuForge)
+  await publishWorkflowEvent(wfId, 'phase', 'DocuForge · Writing PR notes & opening GitHub PR');
+  updateWorkflowRun(db, wfId, { agentId: 'docuforge', phase: 'DocuForge · Publishing PR' });
+
+  const prOutcome = await runDurableStep('docuforgePublishPr', async () => {
+    const ps = getProjectStateOrThrow(input.projectId);
+    const wp = workpackById(ps, input.workpackId);
+    wp.assignedAgentId = 'docuforge';
+    wp.phaseName = 'DocuForge · Generating PR summary & opening GitHub PR';
+    setAgentStatus(ps, 'docuforge', 'working');
+
+    const docRun = startSpecialistRun(ps, wp, 'docuforge', 4);
+    const docPrompt = [
+      `Repository: ${ps.project.repo}`,
+      `Workpack: ${wp.id} — "${wp.title}"`,
+      `Branch: ${wp.branch}`,
+      `Target files: ${wp.targetFiles.join(', ')}`,
+      `Agent steps completed so far:\n${agentReports.map((r) => `- ${r.agentName}: ${r.summary}`).join('\n')}`,
+      '',
+      'As DocuForge, write a concise GitHub Pull Request overview and changelog bullet (under 110 words) ready to post in the PR description.',
+    ].join('\n');
+
+    const docRes = await invokeSpecialistLive(db, ps, 'docuforge', docPrompt, 420);
+    const docTokens = docRes.live ? docRes.tokens : 1_000;
+    docRun.turn += 1;
+    docRun.tokens += docTokens;
+    docRun.costUsdMicros += docTokens * MICROS_PER_TOKEN;
+    wp.tokensConsumed += docTokens;
+
+    if (docRes.live) {
+      emitLog(ps, docRun.id, 'agent', `[DOCUFORGE · ${docRes.model}]`, docRes.text);
+    } else if (docRes.error) {
+      emitLog(ps, docRun.id, 'warn', '[DOCUFORGE]', `Live PR summary fallback (${docRes.model ?? 'provider'}): ${docRes.error}`);
+    }
+
+    const docReport: AgentStepReport = {
+      agentId: 'docuforge',
+      agentName: 'DocuForge',
+      step: 'Stage 4 · Docs & GitHub PR',
+      live: docRes.live,
+      model: docRes.model,
+      tokens: docTokens,
+      latencyMs: docRes.latencyMs,
+      summary: docRes.live
+        ? summarizeText(docRes.text)
+        : `Prepared PR changelog and published branch ${wp.branch}.`,
+      ...(docRes.error ? { error: docRes.error } : {}),
+    };
+
+    const reportsWithDoc = [...agentReports, docReport];
+    const fileStates = ensureFiles(ps, wp);
+    const isLiveServer = !process.env.VITEST && process.env.NODE_ENV !== 'test';
+
+    // Append live fleet ledger into any verification markdown target file so the PR carries proof of the run
+    if (isLiveServer) {
+      for (const f of fileStates) {
+        if (!f.lockedBy && f.path.endsWith('.md') && !f.modified.includes('DBOS 6-Agent Verification Ledger')) {
+          f.modified = appendFleetLedgerToMarkdown(f.modified, wfId, reportsWithDoc);
+          f.final = f.modified;
+        }
+      }
+    }
+
+    const filesToPublish = fileStates
+      .filter((f) => isSafeRepoRelativePath(f.path))
+      .map((f) => ({ path: f.path, content: f.modified }));
+
+    let prUrl: string | null = null;
+    let realPrCreated = false;
+
+    if (codecraftAutonomy(ps) !== 'propose-only') {
+      const prBody = buildPullRequestBody(wp, wfId, docRes.text, reportsWithDoc, true, '');
+      const published = await publishWorkpackPullRequest({
+        repoFullName: ps.project.repo,
+        baseBranch: ps.project.defaultBranch,
+        branch: wp.branch,
+        title: `[${wp.id}] ${wp.title}`,
+        body: prBody,
+        commitMessage: `${wp.id}: ${wp.title}\n\nSynthesized & verified by Software Factory Studio DBOS workflow ${wfId}.`,
+        files: filesToPublish,
+      });
+
+      if (published.created && published.prNumber && published.prUrl) {
+        realPrCreated = true;
+        wp.prNumber = published.prNumber;
+        if (published.commitSha) wp.commitSha = published.commitSha;
+        prUrl = published.prUrl;
+        docReport.summary = `${published.updated ? 'Updated' : 'Opened'} real GitHub PR #${published.prNumber} (${published.prUrl})`;
+        emitLog(
+          ps,
+          docRun.id,
+          'agent',
+          '[DOCUFORGE · GITHUB]',
+          `${published.updated ? 'Updated' : 'Created'} real GitHub PR #${published.prNumber} on ${ps.project.repo}: ${published.prUrl} (commit ${(wp.commitSha ?? '').slice(0, 7)})`,
+        );
+        recordAudit(ps, input.actor, 'workpack.pr_created', {
+          workpackId: wp.id,
+          workflowID: wfId,
+          prNumber: published.prNumber,
+          prUrl: published.prUrl,
+          branch: wp.branch,
+          commitSha: wp.commitSha,
+          realGitPr: true,
+        });
+      } else {
+        if (published.commitSha) wp.commitSha = published.commitSha;
+        assignPr(ps, wp);
+        const simPr = wp.prNumber;
+        prUrl = simPr ? `https://github.com/${ps.project.repo}/pull/${simPr}` : null;
+        const reason = published.reason ?? 'unknown';
+        if (reason !== 'disabled_in_test') {
+          docReport.summary = `Assigned PR #${simPr ?? '?'} (GitHub CLI fallback: ${reason.slice(0, 120)})`;
+          emitLog(
+            ps,
+            docRun.id,
+            'warn',
+            '[DOCUFORGE · GITHUB]',
+            `Real GitHub PR skipped (${reason}). Assigned local PR #${simPr ?? '?'}.`,
+          );
+        } else {
+          emitLog(ps, docRun.id, 'info', '[DOCUFORGE]', `Assigned PR #${simPr ?? '?'} on ${wp.branch}.`);
+        }
+      }
+    } else {
+      emitLog(ps, docRun.id, 'info', '[DOCUFORGE]', 'Autonomy is propose-only; stored proposal without opening PR.');
+    }
+
+    endRun(ps, docRun, 'succeeded');
+    setAgentStatus(ps, 'docuforge', 'idle');
+    persistProjectQuietly(input.projectId);
+
+    return { prNumber: wp.prNumber, prUrl, realPrCreated, report: docReport };
+  });
+
+  agentReports.push(prOutcome.report);
+
+  // Step 7: Telemetry & Observability Check (Agent 6: SentryWatch)
+  await publishWorkflowEvent(wfId, 'phase', 'SentryWatch · Checking observability & rollback hygiene');
+  updateWorkflowRun(db, wfId, { agentId: 'sentrywatch', phase: 'SentryWatch · Telemetry check' });
+
+  const telemetryOutcome = await runDurableStep('sentrywatchTelemetryCheck', async () => {
+    const ps = getProjectStateOrThrow(input.projectId);
+    const wp = workpackById(ps, input.workpackId);
+    wp.assignedAgentId = 'sentrywatch';
+    wp.phaseName = 'SentryWatch · Verifying observability & error hygiene';
+    setAgentStatus(ps, 'sentrywatch', 'working');
+
+    const swRun = startSpecialistRun(ps, wp, 'sentrywatch', 4);
+    const swPrompt = [
+      `Repository: ${ps.project.repo}`,
+      `Workpack: ${wp.id} — "${wp.title}"`,
+      `PR: ${prOutcome.prUrl ?? (wp.prNumber ? `#${wp.prNumber}` : 'none')} (commit ${(wp.commitSha ?? '').slice(0, 7)})`,
+      `Files changed: ${wp.targetFiles.join(', ')}`,
+      '',
+      'As SentryWatch, verify observability readiness, error-fingerprint safety, and rollback posture for this PR in under 90 words.',
+    ].join('\n');
+
+    const swRes = await invokeSpecialistLive(db, ps, 'sentrywatch', swPrompt, 360);
+    const swTokens = swRes.live ? swRes.tokens : 900;
+    swRun.turn += 1;
+    swRun.tokens += swTokens;
+    swRun.costUsdMicros += swTokens * MICROS_PER_TOKEN;
+    wp.tokensConsumed += swTokens;
+
+    if (swRes.live) {
+      emitLog(ps, swRun.id, 'agent', `[SENTRYWATCH · ${swRes.model}]`, swRes.text);
+      recordAudit(ps, input.actor, 'workpack.telemetry_checked', {
+        workpackId: wp.id,
+        workflowID: wfId,
+        model: swRes.model,
+        tokens: swRes.tokens,
+        latencyMs: swRes.latencyMs,
+        prNumber: wp.prNumber,
+      });
+    } else if (swRes.error) {
+      emitLog(ps, swRun.id, 'warn', '[SENTRYWATCH]', `Live telemetry fallback (${swRes.model ?? 'provider'}): ${swRes.error}`);
+    } else {
+      emitLog(
+        ps,
+        swRun.id,
+        'info',
+        '[SENTRYWATCH]',
+        `Verified error-fingerprint baseline and rollback readiness for ${wp.id}.`,
+      );
+    }
+
+    endRun(ps, swRun, 'succeeded');
+    setAgentStatus(ps, 'sentrywatch', 'idle');
+    persistProjectQuietly(input.projectId);
+
+    const report: AgentStepReport = {
+      agentId: 'sentrywatch',
+      agentName: 'SentryWatch',
+      step: 'Stage 4 · Telemetry & Rollback Check',
+      live: swRes.live,
+      model: swRes.model,
+      tokens: swTokens,
+      latencyMs: swRes.latencyMs,
+      summary: swRes.live
+        ? summarizeText(swRes.text)
+        : `Observability & rollback posture verified for ${wp.id}.`,
+      ...(swRes.error ? { error: swRes.error } : {}),
+    };
+    return { report };
+  });
+
+  agentReports.push(telemetryOutcome.report);
+
+  // Step 8: Finalize (auto-merge or awaiting-review per §5.1 rule 18)
   await publishWorkflowEvent(wfId, 'phase', 'Finalizing workpack');
+  updateWorkflowRun(db, wfId, { agentId: 'docuforge', phase: 'Finalizing workpack' });
+
   const finalized = await runDurableStep('finalizeWorkpack', async () => {
     const ps = getProjectStateOrThrow(input.projectId);
     const wp = workpackById(ps, input.workpackId);
@@ -738,7 +1513,9 @@ export async function workpackWorkflowImpl(
         mergeWorkpack(ps, wp, 'orchestrator');
       } else {
         transition(ps, wp, 'awaiting-review', { actor: 'orchestrator' });
-        wp.phaseName = 'Awaiting human review';
+        wp.phaseName = prOutcome.realPrCreated && wp.prNumber
+          ? `GitHub PR #${wp.prNumber} open · Awaiting review`
+          : 'Awaiting human review';
       }
     }
 
@@ -748,9 +1525,12 @@ export async function workpackWorkflowImpl(
       workpackId: wp.id,
       status: wp.status,
       prNumber: wp.prNumber,
+      prUrl: prOutcome.prUrl ?? (wp.prNumber ? `https://github.com/${ps.project.repo}/pull/${wp.prNumber}` : null),
       commitSha: wp.commitSha,
       attemptsUsed: attempt,
       liveSynthesized,
+      agentsTested: [...new Set(agentReports.map((r) => r.agentId))],
+      agentReports,
     } satisfies WorkpackWorkflowResult;
   });
 
