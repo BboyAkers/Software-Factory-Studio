@@ -287,20 +287,21 @@ export function TaskDrawer({ wpId, open, onClose, onSelectEpic }: TaskDrawerProp
 
                 {/* Metadata cards */}
                 <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
-                  <div className="p-3 rounded border border-fluent-border bg-surface-sunken">
+                  <div className="min-w-0 p-3 rounded border border-fluent-border bg-surface-sunken">
                     <span className="text-[11px] text-on-surface-variant block uppercase font-mono">Epic</span>
                     <button
                       type="button"
                       onClick={() => onSelectEpic?.(wp.epicId)}
-                      className="font-medium text-brand hover:underline truncate block text-left"
+                      title={`${wp.epicId} · ${wp.epicTitle || 'View Epic'}`}
+                      className="w-full font-medium text-brand hover:underline truncate block text-left"
                     >
                       {wp.epicId} · {wp.epicTitle || 'View Epic'}
                     </button>
                   </div>
 
-                  <div className="p-3 rounded border border-fluent-border bg-surface-sunken">
+                  <div className="min-w-0 p-3 rounded border border-fluent-border bg-surface-sunken">
                     <span className="text-[11px] text-on-surface-variant block uppercase font-mono">Assigned Agent</span>
-                    <div className="flex items-center gap-1.5 mt-0.5">
+                    <div className="flex items-center gap-1.5 mt-0.5 min-w-0">
                       <Avatar
                         initials={getInitials(wp.assignedAgentId ?? 'Unassigned')}
                         size={18}
@@ -310,14 +311,14 @@ export function TaskDrawer({ wpId, open, onClose, onSelectEpic }: TaskDrawerProp
                     </div>
                   </div>
 
-                  <div className="p-3 rounded border border-fluent-border bg-surface-sunken">
+                  <div className="min-w-0 p-3 rounded border border-fluent-border bg-surface-sunken">
                     <span className="text-[11px] text-on-surface-variant block uppercase font-mono">Attempt</span>
                     <span className="font-semibold text-on-surface">
                       {wp.attempt} / {wp.maxAttempts}
                     </span>
                   </div>
 
-                  <div className="p-3 rounded border border-fluent-border bg-surface-sunken">
+                  <div className="min-w-0 p-3 rounded border border-fluent-border bg-surface-sunken">
                     <span className="text-[11px] text-on-surface-variant block uppercase font-mono">SLA Status</span>
                     <span className="font-medium">
                       {slaInfo?.state === 'breached' ? (
