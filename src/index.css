@@ -248,3 +248,83 @@ dialog[open][data-side='left'] {
     outline-offset: 2px;
   }
 }
+
+/* ------------------------------------------------------------------ */
+/* highlight.js — Fluent Dark / VS Code Dark+ token palette           */
+/* ------------------------------------------------------------------ */
+.hljs {
+  color: #e6edf3;
+  background: transparent;
+}
+
+.hljs-comment,
+.hljs-quote {
+  color: #8b949e;
+  font-style: italic;
+}
+
+.hljs-keyword,
+.hljs-selector-tag,
+.hljs-type,
+.hljs-doctag {
+  color: #ff7b72;
+}
+
+.hljs-title,
+.hljs-title.class_,
+.hljs-title.function_,
+.hljs-section {
+  color: #d2a8ff;
+}
+
+.hljs-built_in,
+.hljs-variable.language_,
+.hljs-literal {
+  color: #79c0ff;
+}
+
+.hljs-number,
+.hljs-meta,
+.hljs-attr,
+.hljs-attribute,
+.hljs-property {
+  color: #79c0ff;
+}
+
+.hljs-string,
+.hljs-regexp,
+.hljs-template-tag,
+.hljs-addition {
+  color: #a5d6ff;
+}
+
+.hljs-variable,
+.hljs-template-variable,
+.hljs-params,
+.hljs-name,
+.hljs-tag {
+  color: #7ee787;
+}
+
+.hljs-symbol,
+.hljs-bullet,
+.hljs-link {
+  color: #60cdff;
+}
+
+.hljs-operator,
+.hljs-punctuation {
+  color: #c9d1d9;
+}
+
+.hljs-deletion {
+  color: #ffa198;
+}
+
+.hljs-emphasis {
+  font-style: italic;
+}
+
+.hljs-strong {
+  font-weight: 600;
+}

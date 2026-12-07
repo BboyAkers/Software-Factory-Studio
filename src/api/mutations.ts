@@ -5,8 +5,10 @@ import {
   type Contract,
   type CreateWorkpackRequest,
   type Epic,
+  type FileContent,
   type ForkWorkflowRequest,
   type HintKind,
+  type LocksResult,
   type PipelineToggle,
   type SteeringHint,
   type SteeringSuggestion,
@@ -241,6 +243,42 @@ export const useUnlockContract = () =>
     invalidate: (p, { workpackId }) => [keys.contracts(p, workpackId), keys.release(p, workpackId)],
     success: (c) => `Unlocked ${c.path}. The change is recorded in the audit log.`,
     errorToast: false,
+  });
+
+export const useLockFile = () =>
+  useApiMutation<{ runId: string; workpackId: string; path: string }, LocksResult>({
+    call: ({ runId, path }) => write.run.lock(runId, path),
+    invalidate: (p, { workpackId }) => [
+      keys.workpack(p, workpackId),
+      keys.workpackDiffs(p, workpackId),
+      keys.workpackFiles(p, workpackId),
+    ],
+    success: (_res, { path }) => `Locked ${path}. Agent writes are blocked until released.`,
+    subject: ({ path }) => path,
+  });
+
+export const useUnlockFile = () =>
+  useApiMutation<{ runId: string; workpackId: string; path: string }, LocksResult>({
+    call: ({ runId, path }) => write.run.unlock(runId, path),
+    invalidate: (p, { workpackId }) => [
+      keys.workpack(p, workpackId),
+      keys.workpackDiffs(p, workpackId),
+      keys.workpackFiles(p, workpackId),
+    ],
+    success: (_res, { path }) => `Released lock on ${path}.`,
+    subject: ({ path }) => path,
+  });
+
+export const useSaveFile = () =>
+  useApiMutation<{ workpackId: string; path: string; content: string }, FileContent>({
+    call: ({ workpackId, path, content }) => write.workpack.saveFile(workpackId, path, content),
+    invalidate: (p, { workpackId }) => [
+      keys.workpack(p, workpackId),
+      keys.workpackDiffs(p, workpackId),
+      keys.workpackFiles(p, workpackId),
+    ],
+    success: (_res, { path }) => `Saved ${path}. Workpack marked human-intervened.`,
+    subject: ({ path }) => path,
   });
 
 // ---------------------------------------------------------------------------

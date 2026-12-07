@@ -109,6 +109,7 @@ export const useIntake = (limit = 20) => useQuery(q.intake(useProjectId(), limit
 export const useWorkpacks = (filters: WorkpackFilters = {}) => useQuery(q.workpacks(useProjectId(), filters));
 export const useWorkpack = (id: string | null) => useQuery(q.workpack(useProjectId(), id));
 export const useDiff = (id: string | null, file: string | null = null) => useQuery(q.diff(useProjectId(), id, file));
+export const useFile = (id: string | null, path: string | null) => useQuery(q.file(useProjectId(), id, path));
 export const useGates = (id: string | null) => useQuery(q.gates(useProjectId(), id));
 export const useScreenshots = (id: string | null) => useQuery(q.screenshots(useProjectId(), id));
 export const useRelease = (id: string | null) => useQuery(q.release(useProjectId(), id));

@@ -1,9 +1,13 @@
 import type { IncomingMessage } from 'node:http';
 import { WebSocket, WebSocketServer } from 'ws';
 import { TerminalClientFrameSchema, type TerminalServerFrame } from '../src/contracts';
-import { appendTerminal, handleInput, readyFrame, scrollback, subscribeTerminal } from '../src/mocks/backend/terminal';
+import { ROLE_LABEL, can } from '../src/domain/rbac';
+import { checkCommand } from '../src/domain/terminalPolicy';
+import { recordAudit } from '../src/mocks/backend/runtime';
 import type { Store } from '../src/mocks/backend/store';
+import { appendTerminal, handleInput, readyFrame, scrollback, subscribeTerminal } from '../src/mocks/backend/terminal';
 import { parseMockToken } from '../src/mocks/http';
+import { executeLiveTerminalCommand } from './terminalExec';
 
 const TERMINAL_STEP_MS = 60;
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
@@ -45,8 +49,12 @@ export function setupTerminalWebSocket(wss: WebSocketServer, getStore: () => Sto
       }
     };
 
-    // Send ready frame and scrollback
-    frame(readyFrame(wp, run, actor.role));
+    const useRealExec = !process.env.VITEST && process.env.FACTORY_SIMULATED_TERMINAL !== 'true';
+
+    // On the live Node server, Engineer+ can also run read-only inspection commands on ended runs
+    const ready = readyFrame(wp, run, actor.role);
+    frame(useRealExec && ready.type === 'ready' ? { ...ready, runActive: true } : ready);
+
     for (const line of scrollback(ps, run.id)) {
       frame({ type: 'line', line });
     }
@@ -65,20 +73,64 @@ export function setupTerminalWebSocket(wss: WebSocketServer, getStore: () => Sto
         return;
       }
 
-      const result = handleInput(ps, wp, run, actor, input.data);
-      if (result.rejected) {
-        return frame(result.rejected);
+      if (!useRealExec) {
+        const result = handleInput(ps, wp, run, actor, input.data);
+        if (result.rejected) {
+          return frame(result.rejected);
+        }
+
+        appendTerminal(ps, run.id, 'command', `$ ${result.normalized}`);
+        for (const line of result.output?.lines ?? []) {
+          await sleep(TERMINAL_STEP_MS);
+          appendTerminal(ps, run.id, line.stream, line.text);
+        }
+        frame({
+          type: 'exit',
+          command: result.normalized ?? input.data,
+          code: result.output?.exitCode ?? 0,
+        });
+        return;
       }
 
-      appendTerminal(ps, run.id, 'command', `$ ${result.normalized}`);
-      for (const line of result.output?.lines ?? []) {
-        await sleep(TERMINAL_STEP_MS);
-        appendTerminal(ps, run.id, line.stream, line.text);
+      const target = { workpackId: wp.id, runId: run.id, command: input.data.trim().slice(0, 256) };
+      if (!can(actor.role, 'terminal.exec')) {
+        recordAudit(ps, actor, 'terminal.rejected', { ...target, reason: 'forbidden' });
+        return frame({
+          type: 'rejected',
+          code: 'forbidden',
+          message: `Requires ${ROLE_LABEL.engineer}.`,
+          requiredRole: 'engineer',
+        });
       }
+
+      const check = checkCommand(input.data);
+      if (!check.ok) {
+        recordAudit(ps, actor, 'terminal.rejected', { ...target, reason: check.rule });
+        return frame({
+          type: 'rejected',
+          code: 'command_not_allowed',
+          rule: check.rule,
+          message: check.message,
+        });
+      }
+
+      recordAudit(ps, actor, 'terminal.exec', { ...target, command: check.normalized, mode: 'live-readonly' });
+      appendTerminal(ps, run.id, 'command', `$ ${check.normalized}`);
+
+      const exitCode = await executeLiveTerminalCommand({
+        ps,
+        wp,
+        run,
+        argv: check.argv,
+        onLine: (stream, text) => {
+          appendTerminal(ps, run.id, stream, text);
+        },
+      });
+
       frame({
         type: 'exit',
-        command: result.normalized ?? input.data,
-        code: result.output?.exitCode ?? 0,
+        command: check.normalized,
+        code: exitCode,
       });
     });
   });
